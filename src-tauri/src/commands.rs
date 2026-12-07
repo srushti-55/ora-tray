@@ -49,12 +49,17 @@ pub fn snooze_promise(
     Ok(promise)
 }
 
+// Commands that may *create* a window must be `async`. A sync command runs on the main
+// thread, and on Windows building a WebView2 there deadlocks (see the "Known issues" on
+// `WebviewWindowBuilder::new`): the first click would hang and no window would appear.
+// Async commands run on the Tokio pool, and window creation is marshalled to the event loop.
+
 #[tauri::command]
-pub fn open_quick_capture(app: AppHandle) -> Result<(), String> {
+pub async fn open_quick_capture(app: AppHandle) -> Result<(), String> {
     windows::show_capture(&app).map_err(err)
 }
 
 #[tauri::command]
-pub fn open_import(app: AppHandle) -> Result<(), String> {
+pub async fn open_import(app: AppHandle) -> Result<(), String> {
     windows::show_import(&app).map_err(err)
 }

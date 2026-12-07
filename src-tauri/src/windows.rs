@@ -31,6 +31,28 @@ const MARGIN: f64 = 8.0;
 /// this window after a blur-hide is treated as "close".
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 
+/// How long a popover waits after `Focused(false)` before deciding the user really left
+/// it (see the blur handler in `get_or_create`).
+const BLUR_SETTLE: Duration = Duration::from_millis(80);
+
+/// Is this window still the one the user is interacting with?
+///
+/// Windows: the OS foreground window is the ground truth, and it stays our top-level
+/// window while focus merely moves into the WebView2 child.
+#[cfg(windows)]
+fn owns_foreground<R: Runtime>(w: &WebviewWindow<R>) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let Ok(ours) = w.hwnd() else { return false };
+    // SAFETY: GetForegroundWindow has no preconditions; we only compare the handle value.
+    let fg = unsafe { GetForegroundWindow() };
+    fg as usize == ours.0 as usize
+}
+
+#[cfg(not(windows))]
+fn owns_foreground<R: Runtime>(w: &WebviewWindow<R>) -> bool {
+    w.is_focused().unwrap_or(false)
+}
+
 #[derive(Default)]
 pub struct WindowState {
     blur_hidden_at: Mutex<HashMap<String, Instant>>,
@@ -161,10 +183,20 @@ fn get_or_create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<W
     let win = w.clone();
     w.on_window_event(move |event| match event {
         WindowEvent::Focused(false) => {
-            if win.is_visible().unwrap_or(false) {
-                let _ = win.hide();
-                handle.state::<WindowState>().mark_blur_hidden(win.label());
-            }
+            // Don't hide on the raw event. When a window is first shown, its WebView2 child
+            // takes keyboard focus from the native window, which arrives here as
+            // `Focused(false)` although the user never left it. Hiding on that made the first
+            // open flash for one frame and vanish. Wait for focus to settle (a single one-shot
+            // timer, no polling), then hide only if this window really lost the foreground.
+            let handle = handle.clone();
+            let win = win.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(BLUR_SETTLE).await;
+                if win.is_visible().unwrap_or(false) && !owns_foreground(&win) {
+                    let _ = win.hide();
+                    handle.state::<WindowState>().mark_blur_hidden(win.label());
+                }
+            });
         }
         WindowEvent::CloseRequested { api, .. } => {
             // Alt+F4 & co. hide instead of destroying, so the next open is instant.

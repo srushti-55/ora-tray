@@ -2737,6 +2737,7 @@ dependencies = [
  "tauri-winrt-notification",
  "thiserror 2.0.21",
  "tokio",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 

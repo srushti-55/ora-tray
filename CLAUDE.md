@@ -65,6 +65,8 @@ pub trait PromiseExtractor: Send + Sync {
 - Rust: `cargo fmt`, `cargo clippy -- -D warnings`, no `unwrap()`/`expect()` outside `main`/setup and tests. Return `Result` with typed errors (`thiserror` style). Map them to strings only at the Tauri command boundary.
 - Timestamps are `i64` **Unix seconds, UTC**. Convert to local time only in the UI.
 - IDs are random 128-bit hex strings, generated in Rust.
+- A Tauri command that can **create a window** (anything reaching `windows::get_or_create`) must be `async fn`. On Windows a sync command runs on the main thread, and building a WebView2 there deadlocks: the window silently never appears (see "Known issues" on `WebviewWindowBuilder::new`).
+- Never hide a popover directly on `WindowEvent::Focused(false)`. On Windows, WebView2 taking focus inside our own window also fires it, which made the first open flash and vanish. `windows.rs` waits `BLUR_SETTLE` and then checks the OS foreground window (`owns_foreground`).
 - Tauri commands are thin. They validate input, call `db`/extractor, and emit events. Business logic lives in plain Rust modules with unit tests.
 - Capabilities (`src-tauri/capabilities/`) grant the minimum permissions needed.
 
