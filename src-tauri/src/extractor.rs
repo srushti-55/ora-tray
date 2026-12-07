@@ -319,13 +319,13 @@ impl RuleBasedExtractor {
 
         let mut text = parsed.text;
         let mut person = parsed.person;
-        if person.is_none() {
-            if let Some(c) = RE_HI_PERSON.captures(&text) {
-                let name = c[1].to_owned();
-                if !parser::NOT_NAMES.contains(&name.to_lowercase().as_str()) {
-                    text = text.replacen(&c[0], "", 1);
-                    person = Some(name);
-                }
+        if person.is_none()
+            && let Some(c) = RE_HI_PERSON.captures(&text)
+        {
+            let name = c[1].to_owned();
+            if !parser::NOT_NAMES.contains(&name.to_lowercase().as_str()) {
+                text = text.replacen(&c[0], "", 1);
+                person = Some(name);
             }
         }
         let text = clean_text(&text);

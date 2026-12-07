@@ -45,7 +45,7 @@ fn owns_foreground<R: Runtime>(w: &WebviewWindow<R>) -> bool {
     let Ok(ours) = w.hwnd() else { return false };
     // SAFETY: GetForegroundWindow has no preconditions; we only compare the handle value.
     let fg = unsafe { GetForegroundWindow() };
-    fg as usize == ours.0 as usize
+    std::ptr::eq(fg, ours.0)
 }
 
 #[cfg(not(windows))]

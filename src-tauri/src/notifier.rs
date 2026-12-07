@@ -118,11 +118,11 @@ fn fire<R: Runtime>(app: &AppHandle<R>, due: &[Promise]) {
 /// At launch, mention overdue promises once (no per-item toasts for old items).
 fn startup_summary<R: Runtime>(app: &AppHandle<R>, now: i64) {
     let Some(db) = app.try_state::<Db>() else { return };
-    if let Ok((_, overdue)) = db.count_open(now) {
-        if overdue > 0 {
-            let s = if overdue == 1 { "" } else { "s" };
-            simple_notification(app, &format!("{overdue} overdue promise{s}"), "Click the Ora tray icon to catch up.");
-        }
+    if let Ok((_, overdue)) = db.count_open(now)
+        && overdue > 0
+    {
+        let s = if overdue == 1 { "" } else { "s" };
+        simple_notification(app, &format!("{overdue} overdue promise{s}"), "Click the Ora tray icon to catch up.");
     }
 }
 

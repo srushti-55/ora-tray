@@ -331,10 +331,10 @@ impl<'a> Scanner<'a> {
         }
         for c in RE_DAY_MONTH.captures_iter(s) {
             let m = c.get(0).expect("group 0");
-            if let (Ok(day), Some(month)) = (c[1].parse::<u32>(), parse_month(&c[2])) {
-                if valid_month_day(month, day) {
-                    push(m.start(), m.end(), Kind::Date(DateSpec::Calendar { month, day }));
-                }
+            if let (Ok(day), Some(month)) = (c[1].parse::<u32>(), parse_month(&c[2]))
+                && valid_month_day(month, day)
+            {
+                push(m.start(), m.end(), Kind::Date(DateSpec::Calendar { month, day }));
             }
         }
         for c in RE_TIME_AMPM.captures_iter(s) {
