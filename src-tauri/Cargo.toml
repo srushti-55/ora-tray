@@ -1,0 +1,54 @@
+[package]
+name = "ora-tray"
+version = "0.1.0"
+description = "A Tauri App"
+authors = ["you"]
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "ora_tray_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# SQLCipher with OpenSSL compiled from source and linked statically (no system OpenSSL or DLLs).
+rusqlite = { version = "0.43.0", features = ["bundled-sqlcipher-vendored-openssl"] }
+keyring = "4.2.0"
+zeroize = "1.9.2"
+regex = "1.13.2"
+rand = "0.10.4"
+mailparse = "0.19.0"
+thiserror = "2.0.21"
+chrono = { version = "0.4.45", features = ["serde"] }
+tauri-plugin-notification = "2.8.1"
+reqwest = { version = "0.13.5", default-features = false, features = ["json"], optional = true }
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2.4.1"
+
+[target."cfg(windows)".dependencies]
+tauri-winrt-notification = "0.8.1"
+
+[features]
+# Local-only AI extraction via Ollama on 127.0.0.1. Off by default: the app stays fully offline.
+ollama = ["dep:reqwest"]

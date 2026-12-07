@@ -1,0 +1,9 @@
+# Keep local builds within a low-RAM budget.
+[build]
+jobs = 2            # at most 2 parallel rustc/cc processes
+
+[profile.dev]
+debug = 0           # no debuginfo: much less memory for rustc and the linker
+
+[profile.test]
+debug = 0

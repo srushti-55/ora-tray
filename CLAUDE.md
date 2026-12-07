@@ -1,0 +1,83 @@
+# Ora Tray: Engineering Standards
+
+Ora Tray is an offline desktop tray app that tracks personal promises ("I'll send you the deck by Friday").
+Stack: **Tauri v2** (Rust core in `src-tauri/`) + **React/TypeScript** UI (`src/`).
+
+These rules are **non-negotiable**. Any change that breaks one needs an explicit, written justification in the PR.
+
+---
+
+## 1. Resource budget
+
+| Metric | Budget | How we hold it |
+|---|---|---|
+| Idle RAM (all processes, incl. WebView) | **< 200 MB** | Tauri v2 (system WebView, no bundled Chromium). Main window is hidden and lazily created from the tray; no heavy JS libs. |
+| Idle CPU | **~0 %** | **No busy-polling loops.** Nothing may wake up on a fixed interval "just to check". |
+
+- Reminders are driven by **one** timer armed to `Db::get_next_due_timestamp()`. Re-arm it after every write that can change the next due time (insert / update / status change / delete). Never a `loop { sleep(1s); check() }`.
+- Waiting work is event-driven: Tauri events, channels, `tokio::sync::Notify`, OS callbacks (global shortcut, tray click).
+- No `setInterval` polling in the UI. Push state from Rust via events.
+- Release profile stays `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`.
+
+## 2. Offline and encrypted storage
+
+- **100 % offline.** The only network traffic allowed is to a **local** model endpoint (Ollama on `127.0.0.1`), and only behind the optional `ollama` cargo feature. No telemetry, analytics, CDN fonts or remote assets. The CSP must not allow remote origins.
+- Storage is a single local SQLite file, `ora_tray.db`, in Tauri's `app_data_dir()`.
+- The database is **encrypted at rest** with SQLCipher via `rusqlite` with the `bundled-sqlcipher` feature. Never link a plain SQLite.
+- All SQL lives in `src-tauri/src/db.rs`. Other modules call typed methods and never write SQL strings.
+- Always use bound parameters (`params![]`). Never `format!` user data into SQL. The one exception is the `PRAGMA key` statement, which cannot be parameterized and holds only our own validated hex.
+
+## 3. Key management
+
+- The key is **32 bytes from a CSPRNG** (`rand` OS RNG), hex-encoded to 64 chars and applied as a raw key: `PRAGMA key = "x'<hex>'"`. A raw key skips PBKDF2, so startup stays fast.
+- It is stored **only** in the OS keychain through the `keyring` crate: `service = "ora-tray"`, `user = "sqlcipher-key"`. Windows Credential Manager, macOS Keychain, Linux Secret Service.
+  - It never goes to disk, config files, env vars, logs, IPC/events, error messages or the frontend.
+- Every buffer that holds the key (raw bytes, hex string, the `PRAGMA` SQL) is wrapped in `zeroize::Zeroizing` and dropped **as soon as the DB is open**.
+- **Fail fast on startup**:
+  - If `PRAGMA cipher_version` returns nothing, the binary is not running SQLCipher. Abort.
+  - If the key cannot unlock the file (the first read of `sqlite_master` fails), abort.
+  - If the DB file exists but the keychain entry is missing, abort. **Never** quietly generate a new key over existing data.
+  - If the stored key is not 64 hex chars, abort.
+- Never `Debug`/`Display`/`log` a key. Error types must not carry key material.
+
+## 4. Extraction is behind a trait
+
+All promise detection (regex rules, `.eml` parsing, local LLM) implements one trait:
+
+```rust
+pub trait PromiseExtractor: Send + Sync {
+    /// Stable identifier, also written to `promises.source` provenance (e.g. "rules", "ollama:llama3.2").
+    fn name(&self) -> &str;
+    /// Pure function of the input text and the reference time. No DB access, no UI access.
+    fn extract(&self, input: &ExtractionInput) -> Result<Vec<ExtractedPromise>, ExtractError>;
+}
+```
+
+- The UI and DB layers depend only on `dyn PromiseExtractor` (held as `Arc<dyn PromiseExtractor>` in Tauri state). Swapping rules for AI is a one-line change where state is built, with **zero** edits to commands, DB code or React.
+- Extractors are **deterministic given their inputs**. "Now" is passed in through `ExtractionInput`, never read from the clock inside the extractor, so tests are reproducible.
+- The deterministic rules extractor is the default and must always work with the network off. The AI extractor may fail; callers fall back to rules.
+- Each extractor ships with table-driven unit tests over fixed inputs.
+
+## 5. Code conventions
+
+- Rust: `cargo fmt`, `cargo clippy -- -D warnings`, no `unwrap()`/`expect()` outside `main`/setup and tests. Return `Result` with typed errors (`thiserror` style). Map them to strings only at the Tauri command boundary.
+- Timestamps are `i64` **Unix seconds, UTC**. Convert to local time only in the UI.
+- IDs are random 128-bit hex strings, generated in Rust.
+- Tauri commands are thin. They validate input, call `db`/extractor, and emit events. Business logic lives in plain Rust modules with unit tests.
+- Capabilities (`src-tauri/capabilities/`) grant the minimum permissions needed.
+
+## 6. Commands
+
+```bash
+cd src-tauri && cargo check                 # fast compile check
+cd src-tauri && cargo check --all-features  # include the optional `ollama` feature
+cd src-tauri && cargo test                  # unit tests (DB tests use a throwaway key, never the keychain)
+npm run tauri dev                           # run the app
+```
+
+### Build notes
+- Needs Rust stable (MSVC toolchain on Windows) and the Visual Studio C++ build tools.
+- `rusqlite` uses `bundled-sqlcipher-vendored-openssl`: SQLCipher **and** OpenSSL (its crypto provider) are compiled from source and linked statically. No system OpenSSL, no `OPENSSL_DIR`, no DLLs to ship.
+  - Windows: building OpenSSL needs **Strawberry Perl** (`winget install StrawberryPerl.StrawberryPerl`). Git Bash's MSYS `perl` does **not** work. From Git Bash, run `export OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe`. From PowerShell/cmd it is found on PATH.
+  - The first build is slow (OpenSSL + SQLCipher + Tauri). Later builds are cached.
+- `src-tauri/.cargo/config.toml` caps builds at `jobs = 2` and `debug = 0` for dev/test so they fit low-RAM machines. Don't raise these in the repo; override locally with `-j N` if you have the memory.

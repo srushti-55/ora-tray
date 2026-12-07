@@ -1,0 +1,575 @@
+//! Encrypted local storage for promises.
+//!
+//! * SQLCipher (via `rusqlite` + `bundled-sqlcipher`) encrypts the whole file at rest.
+//! * The 32-byte raw key lives only in the OS keychain (`keyring`).
+//! * Every buffer holding key material is `Zeroizing` and dropped right after the DB is unlocked.
+//! * Startup fails fast if SQLCipher is not linked, the key is malformed, or the key cannot
+//!   unlock an existing file.
+//!
+//! All SQL for the app lives in this module.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+use rand::TryRng;
+use rand::rngs::SysRng;
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Manager, Runtime};
+use zeroize::Zeroizing;
+
+pub const DB_FILE_NAME: &str = "ora_tray.db";
+pub const KEYRING_SERVICE: &str = "ora-tray";
+pub const KEYRING_USER: &str = "sqlcipher-key";
+
+const KEY_BYTES: usize = 32;
+const KEY_HEX_LEN: usize = KEY_BYTES * 2;
+const SCHEMA_VERSION: i32 = 1;
+
+// ---------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------
+
+/// Storage errors. None of these variants ever carry key material.
+#[derive(Debug, thiserror::Error)]
+pub enum DbError {
+    #[error("could not resolve app data directory: {0}")]
+    AppDir(String),
+    #[error("filesystem error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("OS keychain error: {0}")]
+    Keyring(#[from] keyring::Error),
+    #[error("OS random number generator failed: {0}")]
+    Rng(String),
+    #[error("stored database key is malformed (expected {KEY_HEX_LEN} hex chars)")]
+    MalformedKey,
+    #[error(
+        "database file {0} exists but no key was found in the OS keychain; \
+         refusing to create a new key over existing encrypted data"
+    )]
+    KeyMissingForExistingDb(PathBuf),
+    #[error("SQLCipher is not available: `PRAGMA cipher_version` returned nothing")]
+    CipherUnavailable,
+    #[error("the key in the OS keychain cannot decrypt {0} (wrong key or corrupt file)")]
+    WrongKey(PathBuf),
+    #[error("database schema version {found} is newer than this build supports ({supported})")]
+    SchemaTooNew { found: i32, supported: i32 },
+    #[error("invalid value in database: {0}")]
+    InvalidData(String),
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("database lock poisoned")]
+    Poisoned,
+}
+
+pub type DbResult<T> = Result<T, DbError>;
+
+// ---------------------------------------------------------------------------
+// Model
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromiseStatus {
+    Open,
+    Done,
+    Cancelled,
+}
+
+impl PromiseStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Open => "open",
+            Self::Done => "done",
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    fn parse(s: &str) -> DbResult<Self> {
+        match s {
+            "open" => Ok(Self::Open),
+            "done" => Ok(Self::Done),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(DbError::InvalidData(format!("unknown status {other:?}"))),
+        }
+    }
+}
+
+/// A stored promise. Timestamps are Unix seconds, UTC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Promise {
+    pub id: String,
+    pub text: String,
+    pub person: Option<String>,
+    pub due_at: Option<i64>,
+    pub status: PromiseStatus,
+    /// Provenance, e.g. "manual", "rules", "ollama:llama3.2".
+    pub source: String,
+    pub created_at: i64,
+}
+
+/// Input for [`Db::create_promise`]. `id`, `status` and `created_at` are assigned by the DB layer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NewPromise {
+    pub text: String,
+    pub person: Option<String>,
+    pub due_at: Option<i64>,
+    pub source: String,
+}
+
+/// Partial update for [`Db::update_promise`]. `None` leaves a field unchanged;
+/// `Some(None)` clears a nullable field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromisePatch {
+    pub text: Option<String>,
+    pub person: Option<Option<String>>,
+    pub due_at: Option<Option<i64>>,
+    pub status: Option<PromiseStatus>,
+}
+
+// ---------------------------------------------------------------------------
+// Db handle
+// ---------------------------------------------------------------------------
+
+/// Thread-safe handle to the encrypted database, intended for `tauri::State`.
+pub struct Db {
+    conn: Mutex<Connection>,
+}
+
+impl Db {
+    /// Production entry point: resolve `app_data_dir()`, fetch or create the key in the OS
+    /// keychain, and open `ora_tray.db`. Fails fast on any integrity problem.
+    pub fn init<R: Runtime>(app: &AppHandle<R>) -> DbResult<Self> {
+        let dir = app
+            .path()
+            .app_data_dir()
+            .map_err(|e| DbError::AppDir(e.to_string()))?;
+        std::fs::create_dir_all(&dir)?;
+        let path = dir.join(DB_FILE_NAME);
+
+        let key_hex = load_or_create_key(&path)?;
+        // `key_hex` is dropped (and zeroized) when this function returns, i.e. as soon as
+        // `open_with_key` has unlocked the database.
+        Self::open_with_key(&path, &key_hex)
+    }
+
+    /// Open (or create) an encrypted database at `path` using a 64-char hex raw key.
+    /// Kept separate from the keychain so tests can use a throwaway key.
+    pub fn open_with_key(path: &Path, key_hex: &str) -> DbResult<Self> {
+        validate_key_hex(key_hex)?;
+
+        let conn = Connection::open(path)?;
+        {
+            // SQLCipher raw-key syntax. The whole statement holds the key, so it is zeroized too.
+            let pragma = Zeroizing::new(format!("PRAGMA key = \"x'{key_hex}'\";"));
+            conn.execute_batch(&pragma)?;
+        }
+
+        // 1. Is this build actually linked against SQLCipher?
+        let cipher_version: Option<String> = conn
+            .query_row("PRAGMA cipher_version", [], |r| r.get(0))
+            .optional()?;
+        if cipher_version.as_deref().is_none_or(str::is_empty) {
+            return Err(DbError::CipherUnavailable);
+        }
+
+        // 2. Does the key decrypt the file? SQLCipher only validates on first real read.
+        if conn
+            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))
+            .is_err()
+        {
+            return Err(DbError::WrongKey(path.to_path_buf()));
+        }
+
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        migrate(&conn)?;
+
+        Ok(Self {
+            conn: Mutex::new(conn),
+        })
+    }
+
+    fn conn(&self) -> DbResult<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| DbError::Poisoned)
+    }
+
+    // ---- CRUD ---------------------------------------------------------------
+
+    pub fn create_promise(&self, new: NewPromise) -> DbResult<Promise> {
+        let promise = Promise {
+            id: new_id()?,
+            text: new.text,
+            person: new.person,
+            due_at: new.due_at,
+            status: PromiseStatus::Open,
+            source: new.source,
+            created_at: chrono::Utc::now().timestamp(),
+        };
+        self.conn()?.execute(
+            "INSERT INTO promises (id, text, person, due_at, status, source, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                promise.id,
+                promise.text,
+                promise.person,
+                promise.due_at,
+                promise.status.as_str(),
+                promise.source,
+                promise.created_at,
+            ],
+        )?;
+        Ok(promise)
+    }
+
+    pub fn get_promise(&self, id: &str) -> DbResult<Option<Promise>> {
+        let conn = self.conn()?;
+        let row = conn
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM promises WHERE id = ?1"),
+                params![id],
+                RawPromise::from_row,
+            )
+            .optional()?;
+        row.map(RawPromise::into_promise).transpose()
+    }
+
+    /// List promises, optionally filtered by status. Ordered by due date (undated last),
+    /// then newest first.
+    pub fn list_promises(&self, status: Option<PromiseStatus>) -> DbResult<Vec<Promise>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM promises
+             WHERE (?1 IS NULL OR status = ?1)
+             ORDER BY due_at IS NULL, due_at ASC, created_at DESC"
+        ))?;
+        let rows = stmt.query_map(params![status.map(PromiseStatus::as_str)], RawPromise::from_row)?;
+        rows.map(|r| r?.into_promise()).collect()
+    }
+
+    /// Apply a partial update. Returns the updated promise, or `None` if `id` does not exist.
+    pub fn update_promise(&self, id: &str, patch: PromisePatch) -> DbResult<Option<Promise>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let Some(current) = tx
+            .query_row(
+                &format!("SELECT {COLUMNS} FROM promises WHERE id = ?1"),
+                params![id],
+                RawPromise::from_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let mut p = current.into_promise()?;
+        if let Some(text) = patch.text {
+            p.text = text;
+        }
+        if let Some(person) = patch.person {
+            p.person = person;
+        }
+        if let Some(due_at) = patch.due_at {
+            p.due_at = due_at;
+        }
+        if let Some(status) = patch.status {
+            p.status = status;
+        }
+        tx.execute(
+            "UPDATE promises SET text = ?2, person = ?3, due_at = ?4, status = ?5 WHERE id = ?1",
+            params![p.id, p.text, p.person, p.due_at, p.status.as_str()],
+        )?;
+        tx.commit()?;
+        Ok(Some(p))
+    }
+
+    pub fn set_status(&self, id: &str, status: PromiseStatus) -> DbResult<bool> {
+        let n = self.conn()?.execute(
+            "UPDATE promises SET status = ?2 WHERE id = ?1",
+            params![id, status.as_str()],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Returns `true` if a row was deleted.
+    pub fn delete_promise(&self, id: &str) -> DbResult<bool> {
+        let n = self
+            .conn()?
+            .execute("DELETE FROM promises WHERE id = ?1", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// Earliest `due_at` among **open** promises (overdue ones included), or `None` if nothing
+    /// is scheduled. The reminder scheduler arms a single timer to this instant: no polling.
+    pub fn get_next_due_timestamp(&self) -> DbResult<Option<i64>> {
+        let ts = self.conn()?.query_row(
+            "SELECT MIN(due_at) FROM promises WHERE status = 'open' AND due_at IS NOT NULL",
+            [],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        Ok(ts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Row mapping
+// ---------------------------------------------------------------------------
+
+const COLUMNS: &str = "id, text, person, due_at, status, source, created_at";
+
+/// Row as stored. `status` is parsed afterwards so a bad value becomes a typed error.
+struct RawPromise {
+    id: String,
+    text: String,
+    person: Option<String>,
+    due_at: Option<i64>,
+    status: String,
+    source: String,
+    created_at: i64,
+}
+
+impl RawPromise {
+    fn from_row(r: &Row<'_>) -> rusqlite::Result<Self> {
+        Ok(Self {
+            id: r.get(0)?,
+            text: r.get(1)?,
+            person: r.get(2)?,
+            due_at: r.get(3)?,
+            status: r.get(4)?,
+            source: r.get(5)?,
+            created_at: r.get(6)?,
+        })
+    }
+
+    fn into_promise(self) -> DbResult<Promise> {
+        Ok(Promise {
+            status: PromiseStatus::parse(&self.status)?,
+            id: self.id,
+            text: self.text,
+            person: self.person,
+            due_at: self.due_at,
+            source: self.source,
+            created_at: self.created_at,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Schema
+// ---------------------------------------------------------------------------
+
+fn migrate(conn: &Connection) -> DbResult<()> {
+    let version: i32 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if version > SCHEMA_VERSION {
+        return Err(DbError::SchemaTooNew {
+            found: version,
+            supported: SCHEMA_VERSION,
+        });
+    }
+    if version < 1 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS promises (
+                 id         TEXT PRIMARY KEY,
+                 text       TEXT NOT NULL,
+                 person     TEXT,
+                 due_at     INTEGER,
+                 status     TEXT NOT NULL CHECK (status IN ('open', 'done', 'cancelled')),
+                 source     TEXT NOT NULL,
+                 created_at INTEGER NOT NULL
+             );
+             -- Serves get_next_due_timestamp() and the default list ordering.
+             CREATE INDEX IF NOT EXISTS idx_promises_status_due ON promises (status, due_at);
+             PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Key management
+// ---------------------------------------------------------------------------
+
+/// Fetch the hex key from the OS keychain, or generate and store one on first run.
+fn load_or_create_key(db_path: &Path) -> DbResult<Zeroizing<String>> {
+    let entry = keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER)?;
+    match entry.get_password() {
+        Ok(stored) => {
+            let stored = Zeroizing::new(stored);
+            validate_key_hex(&stored)?;
+            Ok(stored)
+        }
+        Err(keyring::Error::NoEntry) => {
+            if db_path.exists() {
+                // A new key could never decrypt the existing file. Stop instead of
+                // destroying the user's data.
+                return Err(DbError::KeyMissingForExistingDb(db_path.to_path_buf()));
+            }
+            let key = generate_key_hex()?;
+            entry.set_password(&key)?;
+            Ok(key)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// 32 bytes from the OS CSPRNG, hex-encoded. Both buffers are zeroized on drop.
+fn generate_key_hex() -> DbResult<Zeroizing<String>> {
+    let mut bytes = Zeroizing::new([0u8; KEY_BYTES]);
+    SysRng
+        .try_fill_bytes(bytes.as_mut())
+        .map_err(|e| DbError::Rng(e.to_string()))?;
+    Ok(hex_encode(bytes.as_ref()))
+}
+
+fn hex_encode(bytes: &[u8]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(bytes.len() * 2));
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn validate_key_hex(key_hex: &str) -> DbResult<()> {
+    if key_hex.len() == KEY_HEX_LEN && key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Ok(())
+    } else {
+        Err(DbError::MalformedKey)
+    }
+}
+
+/// Random 128-bit id, hex-encoded.
+fn new_id() -> DbResult<String> {
+    let mut bytes = [0u8; 16];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .map_err(|e| DbError::Rng(e.to_string()))?;
+    Ok(hex_encode(&bytes).to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Tests: throwaway keys and temp files only. They never touch the OS keychain.
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct TempDb {
+        path: PathBuf,
+    }
+
+    impl TempDb {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("ora_tray_test_{}.db", new_id().unwrap()));
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", self.path.display()));
+            }
+        }
+    }
+
+    fn new_promise(text: &str, due_at: Option<i64>) -> NewPromise {
+        NewPromise {
+            text: text.into(),
+            person: Some("Alex".into()),
+            due_at,
+            source: "manual".into(),
+        }
+    }
+
+    #[test]
+    fn generated_key_is_64_hex_chars_and_unique() {
+        let a = generate_key_hex().unwrap();
+        let b = generate_key_hex().unwrap();
+        assert!(validate_key_hex(&a).is_ok());
+        assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn rejects_malformed_keys() {
+        assert!(matches!(validate_key_hex("abc"), Err(DbError::MalformedKey)));
+        assert!(matches!(validate_key_hex(&"g".repeat(64)), Err(DbError::MalformedKey)));
+    }
+
+    #[test]
+    fn crud_roundtrip_and_next_due() {
+        let tmp = TempDb::new();
+        let key = generate_key_hex().unwrap();
+        let db = Db::open_with_key(&tmp.path, &key).unwrap();
+
+        assert_eq!(db.get_next_due_timestamp().unwrap(), None);
+
+        let a = db.create_promise(new_promise("send deck", Some(2_000))).unwrap();
+        let b = db.create_promise(new_promise("call mum", Some(1_000))).unwrap();
+        let _c = db.create_promise(new_promise("someday", None)).unwrap();
+
+        assert_eq!(db.get_promise(&a.id).unwrap().as_ref(), Some(&a));
+        assert_eq!(db.list_promises(None).unwrap().len(), 3);
+        assert_eq!(db.get_next_due_timestamp().unwrap(), Some(1_000));
+
+        // Closing the earliest promise moves the next due time forward.
+        assert!(db.set_status(&b.id, PromiseStatus::Done).unwrap());
+        assert_eq!(db.get_next_due_timestamp().unwrap(), Some(2_000));
+        assert_eq!(db.list_promises(Some(PromiseStatus::Open)).unwrap().len(), 2);
+
+        let updated = db
+            .update_promise(
+                &a.id,
+                PromisePatch {
+                    due_at: Some(None),
+                    person: Some(None),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.due_at, None);
+        assert_eq!(updated.person, None);
+        assert_eq!(db.get_next_due_timestamp().unwrap(), None);
+
+        assert!(db.delete_promise(&a.id).unwrap());
+        assert!(!db.delete_promise(&a.id).unwrap());
+        assert!(db.update_promise("missing", PromisePatch::default()).unwrap().is_none());
+    }
+
+    #[test]
+    fn file_is_encrypted_and_wrong_key_fails_fast() {
+        let tmp = TempDb::new();
+        let key = generate_key_hex().unwrap();
+        {
+            let db = Db::open_with_key(&tmp.path, &key).unwrap();
+            db.create_promise(new_promise("secret plaintext marker", None)).unwrap();
+            // Fold the WAL back into the main file so we inspect real on-disk pages.
+            db.conn().unwrap().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);").unwrap();
+        }
+
+        let raw = std::fs::read(&tmp.path).unwrap();
+        assert!(!raw.starts_with(b"SQLite format 3"), "header must be encrypted");
+        assert!(
+            !raw.windows(b"secret plaintext marker".len())
+                .any(|w| w == b"secret plaintext marker"),
+            "row data must not appear in plaintext"
+        );
+
+        let other = generate_key_hex().unwrap();
+        assert!(matches!(
+            Db::open_with_key(&tmp.path, &other),
+            Err(DbError::WrongKey(_))
+        ));
+
+        // The correct key still works.
+        let db = Db::open_with_key(&tmp.path, &key).unwrap();
+        assert_eq!(db.list_promises(None).unwrap().len(), 1);
+    }
+}
