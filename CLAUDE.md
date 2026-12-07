@@ -66,7 +66,23 @@ pub trait PromiseExtractor: Send + Sync {
 - Tauri commands are thin. They validate input, call `db`/extractor, and emit events. Business logic lives in plain Rust modules with unit tests.
 - Capabilities (`src-tauri/capabilities/`) grant the minimum permissions needed.
 
-## 6. Commands
+## 6. Layout
+
+| Path | Role |
+|---|---|
+| `src-tauri/src/lib.rs` | App setup: DB (fail fast), tray, global shortcut, command registry, keep-alive on last window hide |
+| `src-tauri/src/db.rs` | **All** SQL, key management, encryption checks |
+| `src-tauri/src/parser.rs` | Quick-capture parser (pure `parse_capture(input, now)`) and its two commands |
+| `src-tauri/src/commands.rs` | Thin panel commands (list / done / snooze / open capture) |
+| `src-tauri/src/tray.rs` | Tray icon, menu, tooltip counts, `ora://promises-changed` broadcast |
+| `src-tauri/src/windows.rs` | Lazy popover windows (`create: false` in `tauri.conf.json`), tray anchoring, auto-hide on blur |
+| `src/App.tsx` | One bundle; renders `TrayPanel` or `QuickCapture` by window label |
+| `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
+
+- Windows are declared in `tauri.conf.json` with `"create": false, "visible": false` and built on first use, then hidden (never destroyed). At boot there is **no webview**.
+- After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip and emits the event the UI re-fetches on.
+
+## 7. Commands
 
 ```bash
 cd src-tauri && cargo check                 # fast compile check
@@ -78,6 +94,6 @@ npm run tauri dev                           # run the app
 ### Build notes
 - Needs Rust stable (MSVC toolchain on Windows) and the Visual Studio C++ build tools.
 - `rusqlite` uses `bundled-sqlcipher-vendored-openssl`: SQLCipher **and** OpenSSL (its crypto provider) are compiled from source and linked statically. No system OpenSSL, no `OPENSSL_DIR`, no DLLs to ship.
-  - Windows: building OpenSSL needs **Strawberry Perl** (`winget install StrawberryPerl.StrawberryPerl`). Git Bash's MSYS `perl` does **not** work. From Git Bash, run `export OPENSSL_SRC_PERL=C:/Strawberry/perl/bin/perl.exe`. From PowerShell/cmd it is found on PATH.
+  - Windows: building OpenSSL needs **Strawberry Perl**, either the installer (`winget install StrawberryPerl.StrawberryPerl`) or the portable zip. Git Bash's MSYS `perl` does **not** work. Point the build at it with `OPENSSL_SRC_PERL`, e.g. `export OPENSSL_SRC_PERL=C:/Users/<you>/tools/strawberry-perl/perl/bin/perl.exe`. Don't put the portable Strawberry `c/bin` on PATH: its gcc confuses the MSVC build.
   - The first build is slow (OpenSSL + SQLCipher + Tauri). Later builds are cached.
 - `src-tauri/.cargo/config.toml` caps builds at `jobs = 2` and `debug = 0` for dev/test so they fit low-RAM machines. Don't raise these in the repo; override locally with `-j N` if you have the memory.

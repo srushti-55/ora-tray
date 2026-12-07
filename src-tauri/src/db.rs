@@ -301,6 +301,17 @@ impl Db {
         Ok(n > 0)
     }
 
+    /// `(open, overdue)` counts, where overdue means open with `due_at < now`.
+    pub fn count_open(&self, now: i64) -> DbResult<(u32, u32)> {
+        let counts = self.conn()?.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(due_at IS NOT NULL AND due_at < ?1), 0)
+             FROM promises WHERE status = 'open'",
+            params![now],
+            |r| Ok((r.get::<_, u32>(0)?, r.get::<_, u32>(1)?)),
+        )?;
+        Ok(counts)
+    }
+
     /// Earliest `due_at` among **open** promises (overdue ones included), or `None` if nothing
     /// is scheduled. The reminder scheduler arms a single timer to this instant: no polling.
     pub fn get_next_due_timestamp(&self) -> DbResult<Option<i64>> {
@@ -517,6 +528,7 @@ mod tests {
         assert_eq!(db.get_promise(&a.id).unwrap().as_ref(), Some(&a));
         assert_eq!(db.list_promises(None).unwrap().len(), 3);
         assert_eq!(db.get_next_due_timestamp().unwrap(), Some(1_000));
+        assert_eq!(db.count_open(1_500).unwrap(), (3, 1));
 
         // Closing the earliest promise moves the next due time forward.
         assert!(db.set_status(&b.id, PromiseStatus::Done).unwrap());

@@ -1,0 +1,68 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI Variable Text", "Segoe UI", Roboto, sans-serif;
+  --animate-pop: pop 140ms cubic-bezier(0.2, 0.9, 0.3, 1.2);
+}
+
+@keyframes pop {
+  from {
+    opacity: 0;
+    transform: scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Windows are transparent; the visible card is drawn by `.panel-surface`. */
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+input {
+  user-select: text;
+  cursor: text;
+}
+
+@layer components {
+  .panel-surface {
+    @apply border border-black/8 bg-white/97 shadow-[0_12px_40px_-8px_rgb(0_0_0/0.28),0_2px_6px_rgb(0_0_0/0.08)] dark:border-white/10 dark:bg-neutral-900/97;
+  }
+  .btn-icon {
+    @apply grid size-8 shrink-0 place-items-center rounded-lg transition-all active:scale-95;
+  }
+  .btn-ghost {
+    @apply inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[12px] font-medium text-neutral-600 transition-colors hover:bg-neutral-500/10 hover:text-neutral-900 active:scale-[0.98] dark:text-neutral-300 dark:hover:text-white;
+  }
+  .btn-chip {
+    @apply rounded-full border border-neutral-500/15 px-2.5 py-1 text-[11.5px] font-medium text-neutral-600 transition-colors hover:border-violet-500/40 hover:bg-violet-500/10 hover:text-violet-700 dark:text-neutral-300 dark:hover:text-violet-300;
+  }
+  .kbd {
+    @apply rounded border border-neutral-500/20 px-1 py-px font-sans text-[10.5px] text-neutral-500;
+  }
+}
+
+/* Slim native-like scrollbar */
+main::-webkit-scrollbar {
+  width: 8px;
+}
+main::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background: rgb(128 128 128 / 0.3);
+  background-clip: content-box;
+}

@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ora-tray",
+  "productName": "Ora Tray",
   "version": "0.1.0",
   "identifier": "com.shrus.ora-tray",
   "build": {
@@ -10,15 +10,47 @@
     "frontendDist": "../dist"
   },
   "app": {
+    "macOSPrivateApi": true,
     "windows": [
       {
-        "title": "ora-tray",
-        "width": 800,
-        "height": 600
+        "label": "tray-panel",
+        "create": false,
+        "title": "Ora",
+        "width": 380,
+        "height": 560,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "focus": true
+      },
+      {
+        "label": "quick-capture",
+        "create": false,
+        "title": "Ora: Quick capture",
+        "width": 660,
+        "height": 150,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "shadow": false,
+        "resizable": false,
+        "maximizable": false,
+        "minimizable": false,
+        "skipTaskbar": true,
+        "alwaysOnTop": true,
+        "center": true,
+        "focus": true
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost",
+      "devCsp": null
     }
   },
   "bundle": {
