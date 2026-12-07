@@ -19,13 +19,15 @@ Built with **Tauri v2** (Rust core + React/TypeScript/Tailwind UI). No server, n
 ## Contents
 
 1. [Architecture](#architecture)
-2. [Security & encryption design](#security--encryption-design)
-3. [Parser & extractor trade-offs](#parser--extractor-trade-offs)
-4. [Resource footprint](#resource-footprint)
-5. [Build & run](#build--run)
-6. [Testing](#testing)
-7. [Releases (CI)](#releases-ci)
-8. [Unfinished work & known limitations](#unfinished-work--known-limitations)
+2. [Sync design](#sync-design)
+3. [Security & encryption design](#security--encryption-design)
+4. [Parser & extractor trade-offs](#parser--extractor-trade-offs)
+5. [Resource footprint](#resource-footprint)
+6. [Installers](#installers)
+7. [Build & run](#build--run)
+8. [Testing & test data](#testing)
+9. [Releases (CI)](#releases-ci)
+10. [Unfinished work, known bugs & limitations](#unfinished-work-known-bugs--limitations)
 
 ---
 
@@ -112,6 +114,43 @@ Nothing in the app polls: the UI waits for events, and the notifier waits on a t
 - **Windows are created on first use** (`"create": false, "visible": false` in `tauri.conf.json`). At boot there is no WebView process at all: just the Rust core and the tray icon. After first use a window is hidden, not destroyed, so later opens are instant. The rarely used Import window *is* destroyed on close, which gives its memory back.
 - **Commands are thin.** Business logic lives in pure functions (`parse_capture`, `build_report`, `RuleBasedExtractor::extract`) that take "now" as a parameter, so they are unit-tested with a fixed clock and timezone (UTC+05:30, to catch naive-UTC bugs).
 - **Imports never write directly.** `import_preview` returns candidates; only `import_confirm`, after the user has reviewed and edited them, saves the selection in **one transaction**.
+
+---
+
+## Sync design
+
+**Ora has no cloud or cross-device sync, on purpose.** The product promise is "your messages never leave this machine". Any sync server, even an end-to-end encrypted one, adds a network path, an account and a key-distribution problem. So *sync* here means two things: how state stays consistent **inside one machine**, and how data gets **into** Ora from other places.
+
+### 1. In-app sync: one source of truth, pushed by events
+
+```text
+ writer (any of these)                     single write path                  fan-out (tray::promises_changed)
+ ───────────────────────                   ─────────────────                  ────────────────────────────────
+ Quick Capture  (save_quick_capture) ─┐                                     ┌─► tray tooltip recomputed from DB
+ Panel Done/Snooze (set_promise_done) ├─► db.rs (Mutex<Connection>, WAL) ───┼─► emit "ora://promises-changed" ─► every open window re-fetches
+ Import confirm (import_confirm, 1 tx)│                                     └─► Notify::notify_one() ─► notifier re-plans its single sleep
+ Toast buttons (notifier::handle_action)┘
+```
+
+- **The encrypted SQLite file is the only state.** Windows never keep their own copy of the promise list. They re-fetch on `ora://promises-changed` and when they are shown (`ora://window-shown`), so a hidden panel can't show stale data when it reappears.
+- **One write path, one fan-out.** Every mutation goes through `db.rs` and then `tray::promises_changed()`. Adding a writer means calling that one function, and `CLAUDE.md` makes it a rule.
+- **Concurrency:** one `Mutex<Connection>` serialises writes from IPC threads, the Tokio notifier and toast callbacks, which arrive on OS threads. WAL mode keeps reads cheap. An import is a **single transaction**: all confirmed rows appear at once or none do.
+- **No lost wake-ups:** `tokio::sync::Notify` stores a permit if the notifier is busy when a write happens, so the next wait returns immediately and re-plans. A test (`notify_preempts_a_long_sleep`) pins this down.
+- **Idempotent reminders:** the notifier keeps a watermark (`due_between(watermark, now]`), so each due time fires once even across wakes, and an import of old overdue items doesn't cause a burst of toasts.
+
+### 2. Getting data in: import, not live sync
+
+- WhatsApp has no API for personal chats, and reading mail live would need OAuth plus network access. Instead the user **exports** (WhatsApp *Export chat*, `.eml` from any mail client) and **imports**. Nothing is fetched.
+- **Review before write:** `import_preview` is a pure dry run; only `import_confirm` writes.
+- **Re-import is safe within a batch:** candidates are de-duplicated by normalised text plus due time, so an email forwarded in two files produces one promise. *Not yet:* de-duplication against promises **already saved**, so importing the same chat twice creates duplicates (listed under [known bugs](#unfinished-work-known-bugs--limitations)).
+- **Provenance:** each row records its source (`import:whatsapp/rules`, `import:email/ollama:llama3.2`, `quick-capture`).
+
+### 3. If cross-device sync were added
+
+Here is the design I'd follow, so it doesn't weaken the threat model:
+- **End-to-end encrypted, server-blind:** a per-device key in each OS keychain, and devices paired by QR code to exchange a shared sync key. The server, or a dumb file drop such as iCloud Drive or Syncthing, only ever holds ciphertext.
+- **Change log, not file copy:** SQLCipher pages can't be merged. Sync an append-only log of row operations stamped with a hybrid logical clock, and merge per field with last-writer-wins. `status` (done beats open) and `due_at` (the latest snooze wins) resolve cleanly that way.
+- **Tombstones** for deletes, and **IDs are already random 128-bit**, so devices never collide.
 
 ---
 
@@ -235,7 +274,7 @@ There are two engines, both deterministic and offline:
 
 Anything below 0.5 is dropped. The review UI badges ≥ 0.85 *High*, ≥ 0.7 *Medium*, and the rest *Low* (unchecked by default).
 
-On the fixtures, `test-data/whatsapp_chat.txt` (48 messages: 10 commitments plus small talk, links, requests, negations and a third-party promise) yields **exactly the 10**. `test-data/emails/` (12 files) yields **exactly 7**. That excludes the quoted promise in a reply, the forwarded duplicate, the newsletter's "We'll send you…", the OTP's "will expire", the request-only email and the ack.
+On the fixtures, `test-data/whatsapp_chat.txt` yields **exactly the 10** real commitments. It has 50 messages: 10 commitments plus small talk, links, requests, negations, a third-party promise, a deleted message, media and a missed call, of which 47 reach the extractor. `test-data/emails/` (12 files) yields **exactly 7**. That excludes the quoted promise in a reply, the forwarded duplicate, the newsletter's "We'll send you…", the OTP's "will expire", the request-only email and the ack.
 
 ### What the rules miss (deliberately or not)
 
@@ -282,7 +321,7 @@ Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.
 | **Idle**: 30 s window, from 10 s to 40 s after launch | 1 | **17.0 MB** | 3.8 MB | **0.000 CPU-s → 0.00 %** | ✅ measured |
 | **Idle 5 min** | | | | | ⏳ not yet measured. Run the script below with `-CpuWindow 300` |
 | **Quick Capture** open (first WebView2 launch) | | | | | ⏳ not yet measured. Needs the hotkey pressed by hand; WebView2 adds its own browser/GPU/renderer processes |
-| **Bulk import**: `test-data/` (48 chats + 12 emails) in the Import window | | | | | ⏳ not yet measured |
+| **Bulk import**: `test-data/` (50 chat messages + 12 emails) in the Import window | | | | | ⏳ not yet measured |
 
 **Against the budget:**
 - **RAM:** 17 MB at idle is **8.5 % of the 200 MB budget**. The budget's real test is the WebView rows, which are still to be measured.
@@ -340,6 +379,18 @@ $t0 = ($all | Measure-Object CPU -Sum).Sum; Start-Sleep 60; $t1 = ($all | ForEac
 **macOS (Activity Monitor):** search `ora`, and include the `com.apple.WebKit.WebContent` / `Networking` processes it spawns (*View → All Processes, Hierarchically*). Use the **Memory** and **% CPU** columns, or run `top -pid $(pgrep -f "Ora Tray")`.
 
 **Linux:** `ps -o pid,rss,pcpu,cmd -C ora-tray` plus the `WebKitWebProcess` children (`pstree -p $(pgrep ora-tray)`).
+
+---
+
+## Installers
+
+| Platform | Installer | How you get it | Status |
+|---|---|---|---|
+| **Windows 10/11 x64** | `Ora Tray_0.1.0_x64-setup.exe` (NSIS, 3.8 MB) and `Ora Tray_0.1.0_x64_en-US.msi` (5.2 MB) | Attached to the GitHub Release, or build locally: `npm run tauri build` → `src-tauri/target/release/bundle/{nsis,msi}/` | ✅ Built and tested on Windows 11 (hotkey, tray panel, capture → save, Import window, import preview) |
+| **macOS 11+** (Apple Silicon and Intel) | `Ora Tray_0.1.0_aarch64.dmg`, `Ora Tray_0.1.0_x64.dmg` | `release.yml` on a `v*` tag, or build on a Mac (steps below) | ⚠️ Never built or run: no Mac was available (see [unfinished](#unfinished-work-known-bugs--limitations)) |
+| **Linux x64** | `.AppImage`, `.deb` | `release.yml` on a `v*` tag, or build on Linux (steps below) | ⚠️ Never built or run |
+
+The installers are unsigned. Windows SmartScreen shows *"Windows protected your PC"* → **More info → Run anyway**. On macOS: right-click the app → **Open** the first time.
 
 ---
 
@@ -424,6 +475,17 @@ cd .. && npm run build        # tsc --strict + vite
 
 DB tests use a throwaway key and a temp file. **They never touch your keychain.**
 
+### Test data (`test-data/`)
+
+All of it is fake, written for this project: realistic, but no real people or messages.
+
+| Fixture | Contents |
+|---|---|
+| `whatsapp_chat.txt` | An Android-format export between **Aarav** (the user) and **Yash** over 7–8 Dec 2026. It has **50 messages** (Aarav 23, Yash 27); **16 are Hinglish** (*"Deck ka final version kal tak bhej dunga"*, *"Call notes Yash ko kal subah bhejta hu"*, *"main parso tak kar dunga"*). Distractors include questions (*"Kya tum invoice bhej doge?"*), requests (*"Can you please check…"*), *"Invoice already bhej diya tha"* (already done), a negation (*"I won't be able to join"*), a hedge (*"Maybe I'll look at the API docs later, not sure"*), a third party's promise (*"The designer will send…"*), links, `<Media omitted>`, a deleted message and a missed call |
+| `emails/` (12 `.eml`) | A proposal follow-up, a vendor delivery, a Gmail reply thread (the quoted promise must **not** count), a forwarded duplicate, an Outlook-style reply, a newsletter, an OTP, a **Hinglish email**, a request-only email, an ack, a multipart HTML+text email, and a quoted-printable email with an RFC 2047 subject (*"Print run — café menus"*) |
+
+Together that is **62 messages, 17 of them Hinglish**. The end-to-end tests assert the exact expected output: 10 promises from the chat and 7 from the emails, each with its source line or file, person and due time. Try them in the app with **Import → WhatsApp chat / Email folder**.
+
 ---
 
 ## Releases (CI)
@@ -442,9 +504,27 @@ Code signing is wired but optional: add the `APPLE_*` secrets listed in the work
 
 ---
 
-## Unfinished work & known limitations
+## Unfinished work, known bugs & limitations
 
 These are honest notes, not a roadmap disguised as features.
+
+**Not verified**
+- **The macOS and Linux builds have never been compiled or run.** All development and testing happened on one Windows 11 machine. The code is cross-platform: Tauri, and `cfg`-gated notification code for each OS. `ci.yml` and `release.yml` build all three OSes, but **neither workflow has run yet**.
+- **Benchmarks:** only *cold start* and *idle* were measured (17 MB, 0 % CPU). Idle over 5 minutes, Quick Capture with WebView2 running, and bulk import are not measured yet, and those WebView rows are the real test of the 200 MB budget.
+- **Notifications were not tested end to end** with a promise falling due in the installed app: the toast buttons, Done and Snooze. The scheduling logic is unit-tested, but the toast round trip isn't.
+- `cargo clippy -D warnings` hasn't run locally (clippy isn't installed on the dev machine); CI runs it.
+
+**Bugs found in live testing (fixed)**
+
+These are kept here because they shipped in an earlier build:
+- **Clicking Import froze the whole app** (tray, hotkey, everything). Window-creating commands were synchronous, and building a WebView2 from a sync command deadlocks the main thread on Windows. *Fix:* `open_import` and `open_quick_capture` are now `async`.
+- **Every popover vanished on its first open.** The window was shown and then hidden 16 ms later. WebView2 taking focus inside the new window was reported as "window lost focus", which triggered hide-on-blur. *Fix:* wait 80 ms, then hide only if the OS foreground window is really someone else's (`windows::owns_foreground`).
+
+Both were found by driving the release build with synthetic input, reading window state through Win32, and inspecting each WebView over the DevTools protocol. Unit tests can't catch this class of bug, and there is **no automated UI test suite** yet.
+
+**Known bugs (open)**
+- **Re-importing the same file creates duplicates.** De-duplication works within one import but not against promises already saved.
+- **"tom" is not read as "tomorrow".** This is deliberate, so "Email Tom" isn't a date, but Indian-English users often type *"call X tom 2pm"*, and the word stays in the text with no date.
 
 **Notifications**
 - **macOS/Linux action buttons are not verified on real hardware.** The `notify-rust` code path (`wait_for_action`, matching both action ids and macOS button *labels*) compiles only on those targets. It was written against notify-rust 4.19's source but not exercised from this Windows dev machine; `ci.yml` is the first place it compiles. On macOS, notify-rust uses the deprecated `NSUserNotification` API, which shows at most one action button plus *Close*, so "Snooze" may appear in a dropdown.
@@ -461,6 +541,7 @@ These are honest notes, not a roadmap disguised as features.
 - No editing of an existing promise's text or date in the panel (only Done / Snooze); no delete in the UI.
 - Group-chat imports don't infer the recipient; pick or type it in Review.
 - The tray tooltip's overdue count refreshes on any change, when the panel opens, and when the notifier wakes at a due time. A promise that becomes overdue while the notifier sleeps toward a *later* item updates at that next wake.
+- No cross-device sync (see [Sync design](#sync-design)); one machine, one database.
 - No key-rotation or export/backup flow yet. Losing the keychain entry means losing the data, by design.
 - The global shortcut may already be taken (some IMEs use `Ctrl+Shift+Space`). The app logs this and keeps running; it isn't configurable yet.
 - Windows installers are unsigned.
