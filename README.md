@@ -1,7 +1,427 @@
-# Tauri + React + Typescript
+# Ora Tray
 
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+**An offline, encrypted tray app that remembers the promises you make**, typed in a spotlight bar or pulled out of WhatsApp chats and emails, then reminds you when they fall due.
 
-## Recommended IDE Setup
+> `Ctrl/⌘ + Shift + Space` → *"Send deck to Yash Friday 5pm"* → 👤 Yash · 📅 Fri, 17:00 → ↵
 
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+Built with **Tauri v2** (Rust core + React/TypeScript/Tailwind UI). No server, no account, no telemetry. Data lives in one SQLCipher-encrypted file whose key exists only in your OS keychain.
+
+| | |
+|---|---|
+| **Capture** | Global hotkey → frameless bar → live parse preview (person, due date) on every keystroke |
+| **Review** | Tray popover grouped into *Overdue / Today / Upcoming*, one-click Done (with undo), Snooze |
+| **Import** | WhatsApp `.txt` exports and `.eml` files → English + Hinglish commitment extraction → *Review & Confirm* with confidence badges and inline edits |
+| **Remind** | Native notifications with **Done** / **Snooze 1 hour** buttons, from one event-driven task (no polling) |
+| **Swap the brain** | Rules and a local LLM (Ollama) implement the same `PromiseExtractor` trait; nothing else changes |
+
+---
+
+## Contents
+
+1. [Architecture](#architecture)
+2. [Security & encryption design](#security--encryption-design)
+3. [Parser & extractor trade-offs](#parser--extractor-trade-offs)
+4. [Resource footprint](#resource-footprint)
+5. [Build & run](#build--run)
+6. [Testing](#testing)
+7. [Releases (CI)](#releases-ci)
+8. [Unfinished work & known limitations](#unfinished-work--known-limitations)
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph WV["WebViews: created lazily, hidden not destroyed"]
+        QC["Quick Capture bar"]
+        TP["Tray Panel"]
+        IR["Import · Review & Confirm"]
+    end
+
+    subgraph CORE["Rust core (Tauri v2)"]
+        CMD["Tauri commands<br/>(thin, typed)"]
+        PARSE["parser.rs<br/>parse_capture(input, now)"]
+        IMP["importer.rs<br/>WhatsApp .txt · .eml<br/>quote stripping · dedupe"]
+
+        subgraph TRAIT["trait PromiseExtractor: Send + Sync"]
+            RULES["RuleBasedExtractor<br/>English + Hinglish"]
+            OLLAMA["OllamaExtractor<br/>feature = ollama"]
+            FALLBACK["FallbackExtractor<br/>LLM → rules on error"]
+        end
+
+        DB[("db.rs<br/>SQLCipher via rusqlite<br/>bundled-sqlcipher")]
+        NOTIF["notifier.rs<br/>tokio::select!<br/>sleep(next_due) vs Notify"]
+        TRAY["tray.rs<br/>icon · menu · tooltip"]
+    end
+
+    KEY[["OS keychain<br/>keyring crate<br/>32-byte key, hex"]]
+    LLM[("Ollama<br/>127.0.0.1:11434 only")]
+    TOAST[["Native notifications<br/>Done · Snooze 1h"]]
+    HOTKEY[["Global shortcut<br/>Ctrl/⌘+Shift+Space"]]
+
+    QC -- "invoke (IPC)" --> CMD
+    TP -- "invoke (IPC)" --> CMD
+    IR -- "invoke (IPC)" --> CMD
+    CMD -. "emit ora://promises-changed" .-> TP
+
+    CMD --> PARSE
+    CMD --> IMP
+    IMP -- "&dyn PromiseExtractor" --> TRAIT
+    RULES --> PARSE
+    FALLBACK --> OLLAMA
+    FALLBACK --> RULES
+    OLLAMA -- "HTTP, loopback" --> LLM
+
+    CMD --> DB
+    KEY -- "PRAGMA key, then zeroize" --> DB
+    CMD -- "promises_changed()" --> NOTIF
+    NOTIF --> DB
+    NOTIF --> TOAST
+    TOAST -- "Done / Snooze" --> DB
+    NOTIF --> TRAY
+    HOTKEY --> QC
+```
+
+### Data flow in one paragraph
+
+Every write (quick capture, Done, Snooze, import confirm, notification button) ends in `tray::promises_changed()`. That one call:
+
+1. refreshes the tray tooltip ("4 open · 1 overdue");
+2. emits `ora://promises-changed`, so open windows re-fetch;
+3. signals the notifier's `tokio::sync::Notify`, so the reminder task re-plans its single sleep.
+
+Nothing in the app polls: the UI waits for events, and the notifier waits on a timer or a signal.
+
+### Module map
+
+| Path | Responsibility |
+|---|---|
+| `src-tauri/src/lib.rs` | Startup: open DB (fail fast) → tray → global shortcut → notifier; command registry; keep alive when windows close |
+| `src-tauri/src/db.rs` | **All** SQL. Key fetch/generate, `PRAGMA key`, `cipher_version` check, zeroization, migrations, CRUD |
+| `src-tauri/src/parser.rs` | Pure `parse_capture(input, now) → {text, person, due_at}`; quick-capture commands; snooze maths |
+| `src-tauri/src/extractor.rs` | `PromiseExtractor` trait, rules engine, Ollama adapter, fallback combinator |
+| `src-tauri/src/importer.rs` | WhatsApp/email parsing, quoted-reply stripping, newsletter/OTP filter, dedupe, `import_preview` / `import_confirm` |
+| `src-tauri/src/notifier.rs` | Event-driven reminder loop; Windows toast XML buttons; notify-rust actions on macOS/Linux |
+| `src-tauri/src/windows.rs` | Lazy windows from `tauri.conf.json` (`"create": false`), tray anchoring, blur-to-hide |
+| `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
+| `test-data/` | Realistic fixtures. The end-to-end tests assert exact results on them |
+
+### Key design decisions
+
+- **Windows are created on first use** (`"create": false, "visible": false` in `tauri.conf.json`). At boot there is no WebView process at all: just the Rust core and the tray icon. After first use a window is hidden, not destroyed, so later opens are instant. The rarely used Import window *is* destroyed on close, which gives its memory back.
+- **Commands are thin.** Business logic lives in pure functions (`parse_capture`, `build_report`, `RuleBasedExtractor::extract`) that take "now" as a parameter, so they are unit-tested with a fixed clock and timezone (UTC+05:30, to catch naive-UTC bugs).
+- **Imports never write directly.** `import_preview` returns candidates; only `import_confirm`, after the user has reviewed and edited them, saves the selection in **one transaction**.
+
+---
+
+## Security & encryption design
+
+### Threat model
+
+| Threat | In scope? | Mitigation |
+|---|---|---|
+| Laptop stolen / disk image copied / cloud backup of `AppData` leaks | ✅ | Entire DB file encrypted with SQLCipher 4 (AES-256-CBC + HMAC-SHA512 per page). The key never touches disk. |
+| Another OS user on the same machine reads the file | ✅ | Ciphertext only; the key is in *your* keychain, protected by your login. |
+| Key or plaintext leaking via logs, crash reports, IPC, error messages | ✅ | Errors never carry key material; the key never crosses IPC; there is no telemetry. |
+| Message content sent to a cloud LLM | ✅ | The Ollama adapter refuses any non-loopback URL (`http://localhost`, `127.0.0.1`, `::1` only). |
+| Malware running **as you** while you are logged in | ❌ | Out of scope for any local app: it can ask the keychain as you, or read the WebView's memory. |
+| Memory forensics on a live process | ⚠️ partial | Key buffers are zeroized right after unlock. SQLCipher necessarily holds the derived key inside its own context while the DB is open. |
+
+### Key lifecycle
+
+```text
+first launch                                    every launch
+────────────                                    ────────────
+OsRng → 32 random bytes  (Zeroizing<[u8;32]>)   keyring.get("ora-tray","sqlcipher-key")
+  → 64-char hex          (Zeroizing<String>)        → Zeroizing<String>, validated: 64 hex chars
+  → keyring.set(...)                                → PRAGMA key = "x'<hex>'"   (Zeroizing<String>)
+                                                    → PRAGMA cipher_version     (empty ⇒ abort)
+                                                    → SELECT count(*) FROM sqlite_master  (fails ⇒ wrong key ⇒ abort)
+                                                    → all key buffers dropped ⇒ zeroized
+```
+
+- **Raw key, not a passphrase.** `x'…'` skips SQLCipher's PBKDF2 (256k iterations). The key is already 256 bits of CSPRNG output, so stretching adds nothing and costs startup time.
+- **The OS keychain is the only place the key is stored**: Windows Credential Manager (target `sqlcipher-key.ora-tray`), macOS Keychain, Linux Secret Service. `keyring` v4's default store is the real OS store, with no in-memory mock fallback.
+- **Fail fast, never silently re-key:**
+  - If `ora_tray.db` exists but the keychain entry is missing, startup **aborts** with an explicit error instead of generating a new key, because a new key could never decrypt the existing file.
+  - If SQLCipher isn't linked (`cipher_version` is empty), startup **aborts**.
+  - If the key is malformed or wrong, startup **aborts**.
+- **Zeroization** uses `zeroize::Zeroizing` on the random bytes, the hex string and the `PRAGMA key` SQL string; all three are wiped when dropped. The one SQL statement that holds the key is built in a zeroizing buffer, and every other query uses bound parameters.
+
+### Verify encryption at rest yourself
+
+The DB lives in the app data dir:
+
+| OS | Path |
+|---|---|
+| Windows | `%APPDATA%\com.shrus.ora-tray\ora_tray.db` |
+| macOS | `~/Library/Application Support/com.shrus.ora-tray/ora_tray.db` |
+| Linux | `~/.local/share/com.shrus.ora-tray/ora_tray.db` |
+
+```bash
+# 1. A stock sqlite3 cannot open it:
+sqlite3 ora_tray.db ".tables"
+#   Error: file is not a database
+
+# 2. No plaintext header ("SQLite format 3") and none of your promise text:
+head -c 16 ora_tray.db | xxd          # random bytes, not "SQLite format 3\0"
+strings ora_tray.db | grep -i "deck"  # no output, even if you saved "Send deck to Yash"
+
+# 3. With the key, sqlcipher opens it (proves it is SQLCipher, not garbage):
+sqlcipher ora_tray.db "PRAGMA key = \"x'<64-hex-key>'\"; SELECT count(*) FROM promises;"
+```
+
+PowerShell equivalents:
+
+```powershell
+$db = "$env:APPDATA\com.shrus.ora-tray\ora_tray.db"
+Format-Hex $db -Count 16                                  # not 53 51 4C 69 74 65 ("SQLite")
+Select-String -Path $db -Pattern "deck" -SimpleMatch      # no matches
+cmdkey /list | Select-String "ora-tray"                   # the key's keychain entry
+```
+
+The test suite checks this automatically: `db::tests::file_is_encrypted_and_wrong_key_fails_fast` writes a known marker, checkpoints the WAL, and asserts that the file has no SQLite header, that the marker bytes don't appear, and that a different key is rejected.
+
+### Other hardening
+
+- **CSP** `default-src 'self'; connect-src ipc: http://ipc.localhost`: the WebView cannot reach the network.
+- **Capabilities**: `core:default` plus `window:allow-hide` and `window:allow-close`. No filesystem, shell or HTTP permissions are exposed to JS.
+- **Import files are read by the UI** (`File.text()`) and their contents are sent to Rust. The Rust side never opens a path chosen by the frontend. Size limits are 10 MB per file, 50 MB per import, and 1000 files.
+- **Import provenance**: `import_confirm` only accepts `source` values starting with `import:`, at most 64 chars.
+
+---
+
+## Parser & extractor trade-offs
+
+There are two engines, both deterministic and offline:
+
+- **`parser::parse_capture(input, now)`** handles one line you typed on purpose.
+- **`RuleBasedExtractor`** scans messages you *didn't* write for this app, finds commitments in them, then reuses `parse_capture` for dates and people.
+
+### What the rules handle
+
+| Input | Result | Why |
+|---|---|---|
+| `Send deck to Yash Friday 5pm` | text *Send deck* · 👤 Yash · 📅 upcoming Fri 17:00 | Phrases are matched as spans and *claimed*; the text is what's left over |
+| `I'll send the report to Priya by Monday` | *Send the report* · Priya · Mon 17:00 | Filler ("I'll") and connectors ("by", "due by") are absorbed |
+| `in 2 hours`, `in half an hour`, `in 3 days at 5pm` | exact offsets; days keep the clock time unless one is given | |
+| `EOD` at 10:00 → 17:00 today · `EOD` at 18:30 → 23:59 today | "end of day" said after work means *tonight* | |
+| `at 5` → 17:00 · `at 9` → 09:00 | bare-hour heuristic: 1–7 ⇒ pm | |
+| `wednesday 3pm` said Wednesday 10:00 → today · `wednesday 9am` → next week | same weekday: today only if still ahead | |
+| `sat with Yash` → **no date**; `lunch on sat` → Saturday | ambiguous abbreviations (`sat`, `sun`, `wed`) need context | |
+| `Email Tom about the budget` → no person, no date | names need a preposition + capital; `tom` is never "tomorrow" | |
+| `Feb 29` (non-leap year) → next leap year · `Feb 30` → stays in the text | | |
+| **Hinglish:** `Deck kal tak bhej dunga` | *Deck ka final version bhej dunga* · tomorrow 17:00 · matched `bhej dunga` | `kal tak → by tomorrow`, then the English parser |
+| `pricing sheet shaam tak share karta hu` | today 18:00 · matched `share karta hu` | `shaam tak → by evening` |
+| `Call notes Yash ko kal subah bhejta hu` | 👤 Yash · tomorrow 09:00 | `X ko` ⇒ person; `kal subah → tomorrow morning` |
+| `contract parso tak kar dunga` | day after tomorrow 17:00 | `parso → day after tomorrow` |
+
+**Relative dates are anchored to the message's own timestamp, not to "now".** "kal tak" in a chat exported from 5 January means 6 January. `ExtractionInput.reference` carries the sender's local time, and `relative_dates_use_message_time_not_now` tests this.
+
+**What gets filtered out:**
+- questions (`Kya tum invoice bhej doge?`) and requests (`Can you…`, `Please…`, `Kindly…`);
+- past completions (`bhej diya`), negations (`won't`, `nahi`);
+- third-party futures (`The designer will send…`), and `let me know`;
+- near-miss Hinglish (`aata hu` = "I'm coming");
+- links, `<Media omitted>`, deleted messages, missed calls;
+- in email: quoted reply chains, forwarded blocks, signatures, newsletters (`List-Unsubscribe`, `Precedence: bulk`), OTPs and no-reply senders.
+
+**Confidence** is `0.65` for a strong trigger (`I'll`, `bhej dunga`) or `0.5` for a medium one (`let me`, `karna hai`, `on it`), then adjusted:
+- +0.2 if a deadline was found;
+- +0.1 for a concrete action verb;
+- −0.5 for a hedge (`maybe`, `shayad`, `try`);
+- −0.15 when the result is two words or fewer.
+
+Anything below 0.5 is dropped. The review UI badges ≥ 0.85 *High*, ≥ 0.7 *Medium*, and the rest *Low* (unchecked by default).
+
+On the fixtures, `test-data/whatsapp_chat.txt` (48 messages: 10 commitments plus small talk, links, requests, negations and a third-party promise) yields **exactly the 10**. `test-data/emails/` (12 files) yields **exactly 7**. That excludes the quoted promise in a reply, the forwarded duplicate, the newsletter's "We'll send you…", the OTP's "will expire", the request-only email and the ack.
+
+### What the rules miss (deliberately or not)
+
+| Case | Current behaviour | Why it's hard for rules |
+|---|---|---|
+| **"next Friday"** said on a Monday | → *this* week's Friday (never today) | Speakers split between "the coming Friday" and "Friday of next week"; we pick one rule and document it |
+| **Hinglish dates in Quick Capture**: `report kal tak` typed in the bar | `kal tak` stays in the text, **no date** | Hinglish normalisation lives in the extractor, not in `parse_capture`. Easy fix: run `hinglish_to_english` in the quick-capture command too |
+| `kal` meaning **yesterday** (`kal bheja tha`) | Only reached when a future-tense trigger is present, so it is usually harmless; a mixed sentence would mis-date | Needs tense agreement across the clause |
+| Promise split across messages (`Will do` replying to `Can you send the deck?`) | `will do` alone is dropped (confidence 0.35) | Needs conversational context |
+| Numeric dates `12/03` | Not parsed | DD/MM vs MM/DD is locale-dependent; the WhatsApp importer detects order per file, but a single quick-capture line can't |
+| Multiple dates (`move standup from Monday to Friday`) | The first date wins; the rest stays in the text | |
+| Group chats | `recipient` is only inferred for 1:1 chats | The addressee is ambiguous |
+| Sarcasm, idioms, Devanagari script | Not handled | |
+
+### How the AI adapter replaces it
+
+`OllamaExtractor` implements the **same trait**. It is enabled at startup and **nothing else changes**: not the commands, DB, importer or React:
+
+```bash
+ollama pull llama3.2
+cd src-tauri && ORA_EXTRACTOR=ollama cargo run --features ollama
+# optional: ORA_OLLAMA_MODEL=qwen2.5:7b  ORA_OLLAMA_URL=http://127.0.0.1:11434/api/generate
+```
+
+- The prompt gives the message's reference time and asks for JSON (`"format": "json"`, `temperature: 0`).
+- The output is **validated, not trusted**:
+  - due strings are parsed in the message's timezone;
+  - `"null"` and empty values are dropped;
+  - if the cited `matched_phrase` doesn't occur in the message, confidence is halved (an anti-hallucination check).
+- It is wrapped in `FallbackExtractor(ollama, rules)`: if the model is down or returns garbage, extraction quietly uses the rules.
+- `extractors_are_swappable_behind_the_trait` plugs in a failing fake extractor to prove the swap works.
+
+---
+
+## Resource footprint
+
+Budget (from [`CLAUDE.md`](CLAUDE.md)): **idle RAM < 200 MB, idle CPU ≈ 0 %**.
+
+BENCHMARK_TABLE_PLACEHOLDER
+
+### Why it stays small
+
+- **No WebView at boot.** The tray icon is native; WebView2/WKWebView processes start only when a window is first opened.
+- **No polling anywhere:**
+  - the reminder task blocks in `tokio::select!` on *sleep-until-next-due* vs a `Notify`, and with nothing scheduled it waits on the `Notify` alone (no timer);
+  - the UI refreshes on events, and has no `setInterval`.
+- **Release profile:** `lto = true`, `codegen-units = 1`, `opt-level = 3`, `strip = true`, `panic = "abort"`.
+
+### Measure it yourself
+
+**Windows (Task Manager):** *Details* tab → right-click a column header → *Select columns* → enable **Memory (private working set)** and **CPU**.
+- Sum `ora-tray.exe` and every `msedgewebview2.exe` whose *Command line* mentions `com.shrus.ora-tray`. Ora's WebView2 processes are its own, separate from Edge's.
+- Or in PowerShell:
+
+```powershell
+$ora = Get-Process ora-tray
+$wv  = Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" |
+       Where-Object CommandLine -match 'com\.shrus\.ora-tray' |
+       ForEach-Object { Get-Process -Id $_.ProcessId }
+$all = @($ora) + @($wv)
+"{0:N0} MB private, {1} processes" -f (($all | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB), $all.Count
+# CPU over 60 s idle:
+$t0 = ($all | Measure-Object CPU -Sum).Sum; Start-Sleep 60; $t1 = ($all | ForEach-Object { (Get-Process -Id $_.Id).CPU } | Measure-Object -Sum).Sum
+"{0:N3} % of one core" -f ((($t1 - $t0) / 60) * 100)
+```
+
+**macOS (Activity Monitor):** search `ora`, and include the `com.apple.WebKit.WebContent` / `Networking` processes it spawns (*View → All Processes, Hierarchically*). Use the **Memory** and **% CPU** columns, or run `top -pid $(pgrep -f "Ora Tray")`.
+
+**Linux:** `ps -o pid,rss,pcpu,cmd -C ora-tray` plus the `WebKitWebProcess` children (`pstree -p $(pgrep ora-tray)`).
+
+---
+
+## Build & run
+
+### Prerequisites (all platforms)
+
+- **Rust** stable (`rustup`), **Node.js** ≥ 20
+- `npm ci` in the repo root
+
+### Windows
+
+1. **Visual Studio C++ Build Tools** (MSVC + Windows SDK).
+2. **Strawberry Perl.** SQLCipher needs OpenSSL's libcrypto, which is **compiled from source and linked statically** (`rusqlite` feature `bundled-sqlcipher-vendored-openssl`), so there's no system OpenSSL and no DLLs to ship. OpenSSL's `Configure` needs a native Windows Perl; **Git-for-Windows' MSYS perl does not work.**
+   ```powershell
+   winget install StrawberryPerl.StrawberryPerl
+   # or unzip the portable build and point the build at it:
+   $env:OPENSSL_SRC_PERL = "C:\path\to\strawberry\perl\bin\perl.exe"
+   ```
+   Don't put portable Strawberry's `c\bin` on `PATH`: its gcc confuses the MSVC build.
+3. WebView2 is preinstalled on Windows 10/11.
+
+```powershell
+npm ci
+npm run tauri dev      # debug app with hot reload
+npm run tauri build    # release: src-tauri\target\release\bundle\{msi,nsis}\
+```
+
+> On Windows, run `npm` from **PowerShell or cmd**. In some Git Bash setups npm's script runner can't find `node`.
+
+### macOS
+
+```bash
+xcode-select --install
+npm ci && npm run tauri dev
+npm run tauri build    # → src-tauri/target/release/bundle/dmg/*.dmg
+```
+
+The app runs as an *accessory* (menu-bar only, no Dock icon). Grant notification permission on first reminder.
+
+### Linux (Debian/Ubuntu)
+
+```bash
+sudo apt install libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev \
+                 libdbus-1-dev patchelf build-essential perl pkg-config
+npm ci && npm run tauri dev
+npm run tauri build    # → src-tauri/target/release/bundle/{appimage,deb}/
+```
+
+Needs a Secret Service provider (GNOME Keyring or KWallet) for the key, and a tray host (GNOME needs the *AppIndicator* extension).
+
+### Low-memory machines
+
+`src-tauri/.cargo/config.toml` caps Cargo at **2 parallel jobs** and disables debuginfo in dev/test, because the first build compiles OpenSSL, SQLCipher and Tauri. If you have the RAM, override it: `cargo build -j 8`, or `CARGO_BUILD_JOBS=8`.
+
+---
+
+## Testing
+
+```bash
+cd src-tauri
+cargo test                    # 61 tests: parser, extractor, importer (end-to-end on test-data/), db, notifier, tray
+cargo test --features ollama  # +2: loopback-only guard, model-JSON validation (no server needed)
+cd .. && npm run build        # tsc --strict + vite
+```
+
+| Suite | What it pins down |
+|---|---|
+| `parser` (33) | Every date/person form above, DST-safe local resolution, year rollover, Unicode (incl. U+3000 spaces), snooze targets |
+| `extractor` (8) | English and Hinglish positives; an 18-case negative table; hedging; multi-sentence; message-time anchoring; trait swappability |
+| `importer` (11) | Android/iOS/US-order WhatsApp; `.eml` headers, multipart, quoted-printable, RFC 2047; Gmail/Outlook/forward/signature stripping; **exact expected output on `test-data/`** |
+| `db` (4) | CRUD, notifier queries, snooze semantics, batch insert, **encryption at rest**, wrong-key rejection |
+| `notifier` (4) | `Notify` pre-empts a 1 h sleep (paused Tokio clock), exact and capped sleep, action parsing |
+
+DB tests use a throwaway key and a temp file. **They never touch your keychain.**
+
+---
+
+## Releases (CI)
+
+- **`.github/workflows/ci.yml`**: on every push/PR, runs `cargo test --all-features`, `clippy -D warnings` and the frontend build on Windows, macOS and Linux.
+- **`.github/workflows/release.yml`**: pushing a tag `v*` builds with `tauri-apps/tauri-action@v0` and attaches installers to a **draft** GitHub Release:
+  - Windows `.msi` and NSIS `.exe`;
+  - macOS `.dmg` (Apple Silicon and Intel);
+  - Linux `.AppImage` and `.deb`.
+
+```bash
+git tag v0.1.0 && git push origin v0.1.0
+```
+
+Code signing is wired but optional: add the `APPLE_*` secrets listed in the workflow to sign and notarize the macOS build. Windows builds are unsigned, so SmartScreen will warn.
+
+---
+
+## Unfinished work & known limitations
+
+These are honest notes, not a roadmap disguised as features.
+
+**Notifications**
+- **macOS/Linux action buttons are not verified on real hardware.** The `notify-rust` code path (`wait_for_action`, matching both action ids and macOS button *labels*) compiles only on those targets. It was written against notify-rust 4.19's source but not exercised from this Windows dev machine; `ci.yml` is the first place it compiles. On macOS, notify-rust uses the deprecated `NSUserNotification` API, which shows at most one action button plus *Close*, so "Snooze" may appear in a dropdown.
+- **Windows toast identity.** Dev builds (`debug_assertions`) borrow PowerShell's AppUserModelID, which is what `tauri-plugin-notification` does too, so toasts say "Windows PowerShell". Release builds use the bundle identifier, which only resolves to "Ora Tray" once the app is **installed** (the MSI/NSIS installer registers a Start-menu shortcut with that AUMID). Running the bare release `.exe` from `target/` shows no toast at all, or an unnamed one.
+- **Clicking a toast after it moved to Action Center** may not reach the app. Activation callbacks are in-process (no COM activator is registered), so they only fire while the toast object is alive.
+- Each pending macOS/Linux reminder parks one OS thread in `wait_for_action` (blocked, not spinning) until it is clicked or dismissed.
+
+**Parsing / extraction**: see [what the rules miss](#what-the-rules-miss-deliberately-or-not). The most visible gaps:
+- Hinglish dates typed into **Quick Capture** aren't parsed (the extractor's normaliser isn't applied there yet).
+- "next Friday" always means the coming Friday.
+- A promise split across two messages isn't detected.
+
+**Product gaps**
+- No editing of an existing promise's text or date in the panel (only Done / Snooze); no delete in the UI.
+- Group-chat imports don't infer the recipient; pick or type it in Review.
+- The tray tooltip's overdue count refreshes on any change, when the panel opens, and when the notifier wakes at a due time. A promise that becomes overdue while the notifier sleeps toward a *later* item updates at that next wake.
+- No key-rotation or export/backup flow yet. Losing the keychain entry means losing the data, by design.
+- The global shortcut may already be taken (some IMEs use `Ctrl+Shift+Space`). The app logs this and keeps running; it isn't configurable yet.
+- Windows installers are unsigned.
+
+---
+
+<sub>Engineering standards for contributors and coding agents: [`CLAUDE.md`](CLAUDE.md).</sub>
