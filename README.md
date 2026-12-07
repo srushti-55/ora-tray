@@ -160,7 +160,7 @@ The DB lives in the app data dir:
 | Linux | `~/.local/share/com.shrus.ora-tray/ora_tray.db` |
 
 ```bash
-# 1. A stock sqlite3 cannot open it:
+# 1. A stock sqlite3 cannot open it (verified on the release build: exit code 26, SQLITE_NOTADB):
 sqlite3 ora_tray.db ".tables"
 #   Error: file is not a database
 
@@ -274,7 +274,42 @@ cd src-tauri && ORA_EXTRACTOR=ollama cargo run --features ollama
 
 Budget (from [`CLAUDE.md`](CLAUDE.md)): **idle RAM < 200 MB, idle CPU ≈ 0 %**.
 
-BENCHMARK_TABLE_PLACEHOLDER
+Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.1 MB, LTO and stripped), Windows 11, 12 logical cores, on 2026-12-07. Memory is summed over `ora-tray.exe` **and every child process** (there were none at boot). CPU is the change in total CPU-seconds over the window, from `Get-Process`.
+
+| Scenario | Processes | Working set | Private bytes | CPU | Status |
+|---|---|---|---|---|---|
+| **Cold start**: tray icon only, sampled 10 s after launch | 1 | **17.0 MB** | 3.7 MB | 0.078 CPU-s total for the whole startup (DB unlock, migrations, tray, hotkey, notifier) | ✅ measured |
+| **Idle**: 30 s window, from 10 s to 40 s after launch | 1 | **17.0 MB** | 3.8 MB | **0.000 CPU-s → 0.00 %** | ✅ measured |
+| **Idle 5 min** | | | | | ⏳ not yet measured. Run the script below with `-CpuWindow 300` |
+| **Quick Capture** open (first WebView2 launch) | | | | | ⏳ not yet measured. Needs the hotkey pressed by hand; WebView2 adds its own browser/GPU/renderer processes |
+| **Bulk import**: `test-data/` (48 chats + 12 emails) in the Import window | | | | | ⏳ not yet measured |
+
+**Against the budget:**
+- **RAM:** 17 MB at idle is **8.5 % of the 200 MB budget**. The budget's real test is the WebView rows, which are still to be measured.
+- **CPU:** idle is effectively **0 %**. The process used *no measurable CPU time* in 30 s (the counter didn't move from 0.078 s), which is what an event-driven loop with no timers should do.
+
+<details>
+<summary>Measurement script used (PowerShell)</summary>
+
+```powershell
+param([string]$Exe = ".\src-tauri\target\release\ora-tray.exe", [int]$IdleSeconds = 10, [int]$CpuWindow = 30)
+function Get-OraProcs {   # ora-tray.exe + all descendants (WebView2 runs as child processes)
+  $all = Get-CimInstance Win32_Process
+  $ids = @(($all | Where-Object Name -eq 'ora-tray.exe').ProcessId)
+  do { $new = @($all | Where-Object { $ids -contains $_.ParentProcessId -and $ids -notcontains $_.ProcessId })
+       $ids += @($new | ForEach-Object ProcessId) } while ($new.Count)
+  $ids | Where-Object { $_ } | ForEach-Object { Get-Process -Id $_ -ErrorAction SilentlyContinue }
+}
+function Snap { $p = @(Get-OraProcs); [pscustomobject]@{ Procs = $p.Count
+  WorkingMB = [math]::Round(($p | Measure-Object WorkingSet64 -Sum).Sum / 1MB, 1)
+  PrivateMB = [math]::Round(($p | Measure-Object PrivateMemorySize64 -Sum).Sum / 1MB, 1)
+  CpuSec    = ($p | Measure-Object CPU -Sum).Sum } }
+$proc = Start-Process $Exe -PassThru; Start-Sleep $IdleSeconds
+$a = Snap; Start-Sleep $CpuWindow; $b = Snap; $a; $b
+"Idle CPU: {0:N3} % of one core" -f ((($b.CpuSec - $a.CpuSec) / $CpuWindow) * 100)
+Stop-Process -Id $proc.Id
+```
+</details>
 
 ### Why it stays small
 
@@ -334,6 +369,14 @@ npm run tauri build    # release: src-tauri\target\release\bundle\{msi,nsis}\
 ```
 
 > On Windows, run `npm` from **PowerShell or cmd**. In some Git Bash setups npm's script runner can't find `node`.
+
+> **Slow network? `failed to bundle project: timeout: global`.** The first `tauri build` downloads WiX (39 MB) and NSIS from GitHub with a fixed timeout. If that times out, download them yourself and put them where the bundler (tauri-bundler 2.11) looks for its cache. It checks these hashes and skips the download when they match:
+>
+> | Download | Unpack into `%LOCALAPPDATA%\tauri\` | Pinned hash |
+> |---|---|---|
+> | `wixtoolset/wix3` → `wix3141rtm/wix314-binaries.zip` | `WixTools-3.14.1\` (zip contents, flat) | SHA-256 `6ac824e1…2ff43d31` |
+> | `tauri-apps/binary-releases` → `nsis-3.13/nsis-3.13.zip` | `NSIS-3.13\` (the zip's `nsis-3.13` folder, renamed) | SHA-1 `db14f8af…5e09b8e` |
+> | `tauri-apps/nsis-tauri-utils` → `nsis_tauri_utils-v0.6.1/nsis_tauri_utils.zip` | `NSIS-plugins\nsis_tauri_utils-0.6.1\` | SHA-256 `83aede92…bd94db96` |
 
 ### macOS
 
