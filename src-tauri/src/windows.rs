@@ -18,6 +18,7 @@ use tauri::{
 
 pub const PANEL: &str = "tray-panel";
 pub const CAPTURE: &str = "quick-capture";
+pub const IMPORT: &str = "import";
 
 /// Emitted to a window each time it is shown, so the UI can refresh and focus its input.
 pub const EVENT_SHOWN: &str = "ora://window-shown";
@@ -71,6 +72,23 @@ pub fn toggle_panel<R: Runtime>(app: &AppHandle<R>, tray_rect: Option<Rect>) {
 /// Global shortcut: toggle the quick-capture bar on the screen under the cursor.
 pub fn toggle_capture<R: Runtime>(app: &AppHandle<R>) {
     report(toggle(app, CAPTURE, |w| place_spotlight(w, 0.28)));
+}
+
+/// Open (or focus) the Import / Review window, centred.
+pub fn show_import<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    if let Some(panel) = app.get_webview_window(PANEL) {
+        panel.hide()?;
+    }
+    let w = get_or_create(app, IMPORT)?;
+    if !w.is_visible()? {
+        w.center()?;
+    }
+    w.unminimize()?;
+    reveal(app, &w)
+}
+
+fn is_popover(label: &str) -> bool {
+    label == PANEL || label == CAPTURE
 }
 
 /// Show (never toggle) the quick-capture bar, e.g. from the panel's "+" button.
@@ -132,6 +150,12 @@ fn get_or_create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<W
         .cloned()
         .ok_or(tauri::Error::WindowNotFound)?;
     let w = WebviewWindowBuilder::from_config(app, &config)?.build()?;
+
+    if !is_popover(label) {
+        // Regular window (Import): normal focus behaviour; closing destroys it and frees its
+        // webview. The app keeps running (see `RunEvent::ExitRequested` in lib.rs).
+        return Ok(w);
+    }
 
     let handle = app.clone();
     let win = w.clone();

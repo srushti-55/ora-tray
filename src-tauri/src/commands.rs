@@ -53,3 +53,8 @@ pub fn snooze_promise(
 pub fn open_quick_capture(app: AppHandle) -> Result<(), String> {
     windows::show_capture(&app).map_err(err)
 }
+
+#[tauri::command]
+pub fn open_import(app: AppHandle) -> Result<(), String> {
+    windows::show_import(&app).map_err(err)
+}

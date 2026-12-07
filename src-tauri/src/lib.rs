@@ -1,5 +1,8 @@
 pub mod commands;
 pub mod db;
+pub mod extractor;
+pub mod importer;
+pub mod notifier;
 pub mod parser;
 pub mod tray;
 pub mod windows;
@@ -12,6 +15,7 @@ pub const CAPTURE_SHORTCUT: &str = "CommandOrControl+Shift+Space";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu on macOS.
             #[cfg(target_os = "macos")]
@@ -22,10 +26,16 @@ pub fn run() {
             let db = db::Db::init(app.handle())?;
             app.manage(db);
             app.manage(windows::WindowState::default());
+            // Rules by default; `ORA_EXTRACTOR=ollama` with `--features ollama` swaps in the LLM.
+            app.manage(extractor::ExtractorState(extractor::from_env()));
 
             tray::build(app.handle())?;
             #[cfg(desktop)]
             register_capture_shortcut(app.handle())?;
+
+            // Event-driven reminders: one task sleeping until the next due promise.
+            let notifier = notifier::start(app.handle());
+            app.manage(notifier);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -35,12 +45,15 @@ pub fn run() {
             commands::set_promise_done,
             commands::snooze_promise,
             commands::open_quick_capture,
+            commands::open_import,
+            importer::import_preview,
+            importer::import_confirm,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|_app, event| {
-            // Hiding the last window must not quit a tray app; only "Quit Ora" (exit code
-            // Some(0)) does.
+            // Hiding or closing the last window must not quit a tray app; only "Quit Ora"
+            // (exit code Some(0)) does.
             if let RunEvent::ExitRequested { code: None, api, .. } = event {
                 api.prevent_exit();
             }

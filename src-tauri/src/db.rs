@@ -225,6 +225,35 @@ impl Db {
         Ok(promise)
     }
 
+    /// Insert many promises atomically (all or nothing), e.g. a confirmed import.
+    pub fn create_promises(&self, batch: Vec<NewPromise>) -> DbResult<Vec<Promise>> {
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        let mut out = Vec::with_capacity(batch.len());
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO promises (id, text, person, due_at, status, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, 'open', ?5, ?6)",
+            )?;
+            for new in batch {
+                let p = Promise {
+                    id: new_id()?,
+                    text: new.text,
+                    person: new.person,
+                    due_at: new.due_at,
+                    status: PromiseStatus::Open,
+                    source: new.source,
+                    created_at: now,
+                };
+                stmt.execute(params![p.id, p.text, p.person, p.due_at, p.source, p.created_at])?;
+                out.push(p);
+            }
+        }
+        tx.commit()?;
+        Ok(out)
+    }
+
     pub fn get_promise(&self, id: &str) -> DbResult<Option<Promise>> {
         let conn = self.conn()?;
         let row = conn
@@ -299,6 +328,40 @@ impl Db {
             .conn()?
             .execute("DELETE FROM promises WHERE id = ?1", params![id])?;
         Ok(n > 0)
+    }
+
+    /// Push an open promise back by `secs`, counted from its due time or from `now` if it is
+    /// already overdue (so snoozing a stale reminder never lands in the past).
+    pub fn snooze_by(&self, id: &str, secs: i64, now: i64) -> DbResult<bool> {
+        let n = self.conn()?.execute(
+            "UPDATE promises SET due_at = MAX(COALESCE(due_at, ?3), ?3) + ?2, status = 'open'
+             WHERE id = ?1",
+            params![id, secs, now],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Open promises with `after < due_at <= until`, earliest first: the reminders to fire
+    /// when the notifier wakes.
+    pub fn due_between(&self, after: i64, until: i64) -> DbResult<Vec<Promise>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT {COLUMNS} FROM promises
+             WHERE status = 'open' AND due_at > ?1 AND due_at <= ?2
+             ORDER BY due_at ASC"
+        ))?;
+        let rows = stmt.query_map(params![after, until], RawPromise::from_row)?;
+        rows.map(|r| r?.into_promise()).collect()
+    }
+
+    /// Earliest open `due_at` strictly after `ts`: when the notifier should wake next.
+    pub fn next_due_after(&self, ts: i64) -> DbResult<Option<i64>> {
+        let next = self.conn()?.query_row(
+            "SELECT MIN(due_at) FROM promises WHERE status = 'open' AND due_at > ?1",
+            params![ts],
+            |r| r.get::<_, Option<i64>>(0),
+        )?;
+        Ok(next)
     }
 
     /// `(open, overdue)` counts, where overdue means open with `due_at < now`.
@@ -549,6 +612,24 @@ mod tests {
         assert_eq!(updated.due_at, None);
         assert_eq!(updated.person, None);
         assert_eq!(db.get_next_due_timestamp().unwrap(), None);
+
+        // Notifier queries.
+        let c = db.create_promise(new_promise("ping", Some(5_000))).unwrap();
+        assert_eq!(db.next_due_after(1_000).unwrap(), Some(5_000));
+        assert_eq!(db.next_due_after(5_000).unwrap(), None);
+        assert_eq!(db.due_between(4_999, 5_000).unwrap(), vec![c.clone()]);
+        assert!(db.due_between(5_000, 9_000).unwrap().is_empty());
+        // Snooze from the due time, or from now when already overdue.
+        assert!(db.snooze_by(&c.id, 3_600, 1_000).unwrap());
+        assert_eq!(db.get_promise(&c.id).unwrap().unwrap().due_at, Some(8_600));
+        assert!(db.snooze_by(&c.id, 3_600, 20_000).unwrap());
+        assert_eq!(db.get_promise(&c.id).unwrap().unwrap().due_at, Some(23_600));
+
+        let batch = db
+            .create_promises(vec![new_promise("x", None), new_promise("y", Some(1))])
+            .unwrap();
+        assert_eq!(batch.len(), 2);
+        assert_eq!(db.get_promise(&batch[1].id).unwrap().unwrap().text, "y");
 
         assert!(db.delete_promise(&a.id).unwrap());
         assert!(!db.delete_promise(&a.id).unwrap());

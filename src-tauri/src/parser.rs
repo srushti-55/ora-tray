@@ -142,7 +142,7 @@ re!(RE_HALF_HOUR, r"(?i)\bin\s+half\s+an?\s+hour\b");
 re!(RE_EOD, r"(?i)\b(?:eod|cob|end\s+of\s+(?:the\s+)?day|close\s+of\s+business)\b");
 re!(RE_EOW, r"(?i)\b(?:eow|end\s+of\s+(?:the\s+)?week)\b");
 re!(RE_NEXT_WEEK, r"(?i)\bnext\s+week\b");
-re!(RE_DAY_WORD, r"(?i)\b(today|tonight|tomorrow|tomorow|tmrw|tmr)\b");
+re!(RE_DAY_WORD, r"(?i)\b(day\s+after\s+tomorrow|today|tonight|tomorrow|tomorow|tmrw|tmr)\b");
 re!(
     RE_WEEKDAY,
     r"(?i)\b(?:(next|this|coming)\s+)?(monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tues?|wed|thu(?:rs?)?|fri|sat|sun)\b\.?"
@@ -168,7 +168,7 @@ const CONNECTORS: &[&str] = &["by", "on", "at", "before", "due", "until", "till"
 const AMBIGUOUS_WEEKDAYS: &[&str] = &["sat", "sun", "wed"];
 
 /// Capitalised words that are never a person's name.
-const NOT_NAMES: &[&str] = &[
+pub(crate) const NOT_NAMES: &[&str] = &[
     "i", "me", "you", "him", "her", "them", "us", "we", "the", "a", "an", "my", "our", "eod", "eow",
     "cob", "today", "tonight", "tomorrow", "noon", "midnight", "monday", "tuesday", "wednesday",
     "thursday", "friday", "saturday", "sunday", "mon", "tue", "tues", "wed", "thu", "thur", "thurs",
@@ -186,6 +186,7 @@ enum DateSpec {
     Today,
     Tonight,
     Tomorrow,
+    DayAfterTomorrow,
     Weekday { day: Weekday, strictly_after_today: bool },
     NextWeek,
     Eod,
@@ -296,8 +297,10 @@ impl<'a> Scanner<'a> {
         }
         for c in RE_DAY_WORD.captures_iter(s) {
             let m = c.get(0).expect("group 0");
-            let spec = match c[1].to_ascii_lowercase().as_str() {
+            let word = c[1].to_ascii_lowercase();
+            let spec = match word.as_str() {
                 "today" => DateSpec::Today,
+                w if w.starts_with("day") => DateSpec::DayAfterTomorrow,
                 "tonight" => DateSpec::Tonight,
                 _ => DateSpec::Tomorrow,
             };
@@ -494,6 +497,7 @@ impl When {
                 at(today, t)
             }
             DateSpec::Tomorrow => at(today + Duration::days(1), self.time.unwrap_or(default)),
+            DateSpec::DayAfterTomorrow => at(today + Duration::days(2), self.time.unwrap_or(default)),
             DateSpec::Weekday { day, strictly_after_today } => {
                 let t = self.time.unwrap_or(default);
                 let mut ahead = days_until(today.weekday(), day, false);
@@ -716,6 +720,8 @@ mod tests {
         assert_eq!(due("call mum tmrw 9am"), Some(at(2026, 12, 10, 9, 0)));
         assert_eq!(due("call mum today"), Some(at(2026, 12, 9, 17, 0)));
         assert_eq!(parse("call mum tomorrow").text, "Call mum");
+        assert_eq!(due("pay rent day after tomorrow"), Some(at(2026, 12, 11, 17, 0)));
+        assert_eq!(parse("pay rent day after tomorrow").text, "Pay rent");
     }
 
     #[test]

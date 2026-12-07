@@ -55,7 +55,9 @@ pub trait PromiseExtractor: Send + Sync {
 
 - The UI and DB layers depend only on `dyn PromiseExtractor` (held as `Arc<dyn PromiseExtractor>` in Tauri state). Swapping rules for AI is a one-line change where state is built, with **zero** edits to commands, DB code or React.
 - Extractors are **deterministic given their inputs**. "Now" is passed in through `ExtractionInput`, never read from the clock inside the extractor, so tests are reproducible.
-- The deterministic rules extractor is the default and must always work with the network off. The AI extractor may fail; callers fall back to rules.
+- The deterministic rules extractor is the default and must always work with the network off. The AI extractor may fail; `FallbackExtractor` drops back to rules.
+- Enable the LLM with `cargo run --features ollama` + `ORA_EXTRACTOR=ollama` (optionally `ORA_OLLAMA_MODEL`, `ORA_OLLAMA_URL`). Non-loopback URLs are refused.
+- Imports never write to the DB directly. `import_preview` returns candidates; only `import_confirm` (after user review) saves them, in one transaction.
 - Each extractor ships with table-driven unit tests over fixed inputs.
 
 ## 5. Code conventions
@@ -75,12 +77,16 @@ pub trait PromiseExtractor: Send + Sync {
 | `src-tauri/src/parser.rs` | Quick-capture parser (pure `parse_capture(input, now)`) and its two commands |
 | `src-tauri/src/commands.rs` | Thin panel commands (list / done / snooze / open capture) |
 | `src-tauri/src/tray.rs` | Tray icon, menu, tooltip counts, `ora://promises-changed` broadcast |
-| `src-tauri/src/windows.rs` | Lazy popover windows (`create: false` in `tauri.conf.json`), tray anchoring, auto-hide on blur |
-| `src/App.tsx` | One bundle; renders `TrayPanel` or `QuickCapture` by window label |
+| `src-tauri/src/windows.rs` | Lazy windows (`create: false` in `tauri.conf.json`), tray anchoring, popover auto-hide on blur; the Import window is a normal window, destroyed on close |
+| `src-tauri/src/extractor.rs` | `PromiseExtractor` trait, `RuleBasedExtractor` (English + Hinglish), `FallbackExtractor`, `OllamaExtractor` (feature `ollama`) |
+| `src-tauri/src/importer.rs` | WhatsApp `.txt` + `.eml` parsing (quoted-reply stripping, newsletter/OTP skip), dedupe, `import_preview` / `import_confirm` |
+| `src-tauri/src/notifier.rs` | One Tokio task: `select!` on sleep-until-next-due vs `Notify`; native toasts with Done / Snooze 1 hour |
+| `test-data/` | Realistic fixtures; `importer.rs` end-to-end tests assert exact results on them |
+| `src/App.tsx` | One bundle; renders `TrayPanel`, `QuickCapture` or `ImportReview` by window label |
 | `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
 
 - Windows are declared in `tauri.conf.json` with `"create": false, "visible": false` and built on first use, then hidden (never destroyed). At boot there is **no webview**.
-- After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip and emits the event the UI re-fetches on.
+- After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip, emits the event the UI re-fetches on, **and wakes the notifier** so it re-plans its single sleep. Skipping it means a reminder fires at a stale time.
 
 ## 7. Commands
 

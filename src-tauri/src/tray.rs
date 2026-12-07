@@ -51,9 +51,13 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Call after every write: updates the tooltip and tells open windows to re-fetch.
+/// Call after every write: updates the tooltip, tells open windows to re-fetch, and wakes
+/// the reminder task so it re-plans its single sleep.
 pub fn promises_changed<R: Runtime>(app: &AppHandle<R>) {
     refresh_tooltip(app);
+    if let Some(notifier) = app.try_state::<crate::notifier::Notifier>() {
+        notifier.wake();
+    }
     if let Err(e) = app.emit(EVENT_PROMISES_CHANGED, ()) {
         eprintln!("[ora] emit failed: {e}");
     }

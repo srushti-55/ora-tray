@@ -1,0 +1,25 @@
+From: Aarav Mehta <aarav@acme.dev>
+To: Neha Kapoor <neha@northwind.example>
+Subject: Pricing
+Date: Tue, 08 Dec 2026 12:30:00 +0530
+Message-ID: <am-pricing@acme.dev>
+MIME-Version: 1.0
+Content-Type: multipart/alternative; boundary="b1_ora"
+
+--b1_ora
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hi Neha,
+
+I will get back to you on pricing by Monday.
+
+Aarav
+
+--b1_ora
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<html><body><p>Hi Neha,</p><p>I will get back to you on pricing by Monday.</p><p>Aarav</p></body></html>
+
+--b1_ora--

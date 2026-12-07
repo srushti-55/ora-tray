@@ -157,9 +157,9 @@ export function TrayPanel() {
         {/* Footer */}
         <footer className="flex items-center gap-2 border-t border-neutral-500/10 px-3 py-2.5">
           <button
-            onClick={() => setNotice("Email & text import is coming in the next step.")}
+            onClick={() => void api.openImport().catch((e) => setNotice(errorMessage(e)))}
             className="btn-ghost"
-            title="Import promises from an email (.eml) or text"
+            title="Import promises from a WhatsApp chat or emails"
           >
             <ImportIcon className="size-3.5" /> Import
           </button>

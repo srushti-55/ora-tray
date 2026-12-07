@@ -1,0 +1,53 @@
+07/12/2026, 09:02 - Messages and calls are end-to-end encrypted. No one outside of this chat, not even WhatsApp, can read or listen to them. Tap to learn more.
+07/12/2026, 09:14 - Yash: Good morning! Client call shifted to 4pm today
+07/12/2026, 09:15 - Aarav: ok
+07/12/2026, 09:15 - Aarav: Deck ka final version kal tak bhej dunga
+07/12/2026, 09:16 - Yash: 👍
+07/12/2026, 09:18 - Yash: Can you also share the pricing sheet?
+07/12/2026, 09:20 - Aarav: Haan, pricing sheet shaam tak share karta hu
+07/12/2026, 09:21 - Yash: haha perfect
+07/12/2026, 09:30 - Yash: https://www.figma.com/file/abc123/Q1-roadmap
+07/12/2026, 09:31 - Yash: <Media omitted>
+07/12/2026, 09:45 - Aarav: Will review the Figma file by EOD
+07/12/2026, 10:02 - Yash: Kya tum invoice bhej doge?
+07/12/2026, 10:05 - Aarav: Invoice already bhej diya tha last week
+07/12/2026, 10:06 - Yash: Oh ok, mil gaya. Thanks!
+07/12/2026, 10:40 - Yash: I'll set up the meeting with Priya for Thursday
+07/12/2026, 10:41 - Aarav: sure
+07/12/2026, 11:15 - Aarav: Maybe I'll look at the API docs later, not sure
+07/12/2026, 11:16 - Yash: lol
+07/12/2026, 11:30 - Aarav: Forwarded: "Team offsite registration closes Friday" https://forms.gle/xyz123
+07/12/2026, 12:05 - Yash: Lunch?
+07/12/2026, 12:06 - Aarav: 10 min mein aata hu
+07/12/2026, 13:30 - Yash: Client ne contract sign kar diya 🎉
+07/12/2026, 13:31 - Aarav: Awesome!!
+07/12/2026, 14:10 - Yash: Legal team ko contract ki copy chahiye
+07/12/2026, 14:12 - Aarav: Haan, contract legal ko forward karna hai, main parso tak kar dunga
+07/12/2026, 15:00 - Yash: Call in 5?
+07/12/2026, 15:01 - Aarav: 👍👍
+07/12/2026, 16:45 - Aarav: Call notes Yash ko kal subah bhejta hu
+07/12/2026, 16:46 - Yash: Thanks yaar
+07/12/2026, 18:20 - Yash: Btw I won't be able to join standup tomorrow
+07/12/2026, 18:21 - Aarav: No worries
+08/12/2026, 09:05 - Yash: Reminder: vendor payment due today
+08/12/2026, 09:07 - Aarav: I'll get back to you on the vendor payment by 3pm
+08/12/2026, 09:08 - Yash: ok cool
+08/12/2026, 10:30 - Aarav: This message was deleted
+08/12/2026, 11:00 - Yash: Did you see the email from HR?
+08/12/2026, 11:02 - Aarav: haan dekha. Will do the form tonight
+08/12/2026, 12:40 - Yash: The designer will send revised mockups on Monday
+08/12/2026, 12:41 - Aarav: nice
+08/12/2026, 15:15 - Yash: Can you please check the staging build?
+08/12/2026, 15:20 - Aarav: Staging build check kar lunga, give me 30 mins
+08/12/2026, 15:21 - Yash: 🙏
+08/12/2026, 17:55 - Yash: Kal ka plan?
+08/12/2026, 17:58 - Aarav: Kal pura din workshop hai, I might be offline
+08/12/2026, 18:00 - Yash: theek hai
+08/12/2026, 18:05 - Aarav: Monday ko budget sheet update kar dunga, promise
+08/12/2026, 18:06 - Yash: 😂 noted
+08/12/2026, 18:30 - Yash: https://youtu.be/dQw4w9WgXcQ
+08/12/2026, 18:31 - Aarav: haha
+08/12/2026, 19:10 - Aarav: Recap for tomorrow:
+- slides
+- budget numbers
+08/12/2026, 19:12 - Yash: Missed voice call

@@ -1,0 +1,10 @@
+From: SecureBank <no-reply@securebank.example>
+To: aarav@acme.dev
+Subject: Your OTP is 482913
+Date: Mon, 07 Dec 2026 12:01:00 +0530
+Message-ID: <otp-55@securebank.example>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+
+Use 482913 to verify your login. It will expire in 10 minutes.
+We will never ask you for this code. Do not share it with anyone.

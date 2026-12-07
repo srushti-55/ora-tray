@@ -23,6 +23,42 @@ export interface ParsedCapture {
 
 export type SnoozeOption = "hour" | "tomorrow" | "next_week";
 
+export interface ImportFile {
+  name: string;
+  content: string;
+}
+
+export interface Candidate {
+  text: string;
+  person: string | null;
+  due_at: number | null;
+  confidence: number;
+  matched_phrase: string;
+  sender: string;
+  recipient: string | null;
+  sent_at: number;
+  source: string;
+  source_ref: string;
+  context: string;
+}
+
+export interface ImportReport {
+  extractor: string;
+  files: number;
+  messages_scanned: number;
+  skipped: { name: string; reason: string }[];
+  senders: string[];
+  candidates: Candidate[];
+  duplicates_removed: number;
+}
+
+export interface ConfirmItem {
+  text: string;
+  person: string | null;
+  due_at: number | null;
+  source: string;
+}
+
 export const api = {
   previewQuickCapture: (input: string) => invoke<ParsedCapture>("preview_quick_capture", { input }),
   saveQuickCapture: (input: string) => invoke<OraPromise>("save_quick_capture", { input }),
@@ -30,6 +66,9 @@ export const api = {
   setPromiseDone: (id: string, done: boolean) => invoke<void>("set_promise_done", { id, done }),
   snoozePromise: (id: string, option: SnoozeOption) => invoke<OraPromise>("snooze_promise", { id, option }),
   openQuickCapture: () => invoke<void>("open_quick_capture"),
+  openImport: () => invoke<void>("open_import"),
+  importPreview: (files: ImportFile[]) => invoke<ImportReport>("import_preview", { files }),
+  importConfirm: (items: ConfirmItem[]) => invoke<number>("import_confirm", { items }),
 };
 
 // Event names: keep in sync with `tray.rs` / `windows.rs`.

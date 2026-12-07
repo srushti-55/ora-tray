@@ -46,6 +46,20 @@
         "alwaysOnTop": true,
         "center": true,
         "focus": true
+      },
+      {
+        "label": "import",
+        "create": false,
+        "title": "Import promises · Ora",
+        "width": 820,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 480,
+        "visible": false,
+        "decorations": true,
+        "resizable": true,
+        "center": true,
+        "focus": true
       }
     ],
     "security": {

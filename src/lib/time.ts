@@ -65,3 +65,24 @@ export function groupPromises(list: OraPromise[], now: Date = new Date()): Group
   groups.someday.sort((a, b) => b.created_at - a.created_at);
   return groups;
 }
+
+const pad = (n: number) => String(n).padStart(2, "0");
+
+/** Unix seconds → value for `<input type="datetime-local">` (local time). */
+export function toLocalInput(ts: number | null): string {
+  if (ts === null) return "";
+  const d = new Date(ts * 1000);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** `datetime-local` value → Unix seconds, or null when empty/invalid. */
+export function fromLocalInput(value: string): number | null {
+  if (!value) return null;
+  const ms = new Date(value).getTime(); // no "Z": parsed as local time
+  return Number.isNaN(ms) ? null : Math.floor(ms / 1000);
+}
+
+const sentFmt = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
+export function formatSent(ts: number): string {
+  return sentFmt.format(new Date(ts * 1000));
+}
