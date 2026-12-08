@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
   Measures Ora Tray's RAM and CPU in each README scenario and prints Markdown table rows.
 
@@ -14,6 +14,10 @@
       powershell -ExecutionPolicy Bypass -File scripts\measure.ps1 -LongIdleSeconds 300   # adds a 5-min idle row
 
   Results are printed and saved to measurements.md.
+
+  Build with the embedded UI first. A plain `cargo build --release` loads the dev server
+  (localhost:1420) and every window shows "localhost refused to connect":
+      cd src-tauri; cargo build --release --features tauri/custom-protocol
 #>
 param(
   [string]$Exe = ".\src-tauri\target\release\ora-tray.exe",
@@ -80,13 +84,34 @@ function Measure-Peak([int]$seconds) {
   $peak
 }
 
-function Pause-For([string]$what) {
-  Write-Host ""
-  Write-Host ">>> $what" -ForegroundColor Cyan
-  [void](Read-Host "    Then press Enter here")
+
+Add-Type -Namespace Ora -Name Win -MemberDefinition @"
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern System.IntPtr FindWindow(string cls, string title);
+[DllImport("user32.dll")] public static extern bool IsWindowVisible(System.IntPtr h);
+"@
+
+function Test-WindowVisible([string]$title) {
+  $h = [Ora.Win]::FindWindow($null, $title)
+  ($h -ne [System.IntPtr]::Zero) -and [Ora.Win]::IsWindowVisible($h)
 }
 
-if (-not (Test-Path $Exe)) { throw "Release binary not found at $Exe. Build it: cd src-tauri; cargo build --release" }
+# Wait (no keypress needed) until an Ora window is shown / gone. Returns $false on timeout.
+function Wait-Window([string]$title, [bool]$visible, [int]$timeoutSec = 120) {
+  $end = (Get-Date).AddSeconds($timeoutSec)
+  while ((Get-Date) -lt $end) {
+    if ((Test-WindowVisible $title) -eq $visible) { return $true }
+    Start-Sleep -Milliseconds 200
+  }
+  Write-Host "    (timed out waiting; this row may not be valid)" -ForegroundColor Red
+  $false
+}
+
+function Say([string]$what) {
+  Write-Host ""
+  Write-Host ">>> $what" -ForegroundColor Cyan
+}
+
+if (-not (Test-Path $Exe)) { throw "Release binary not found at $Exe. Build it: cd src-tauri; cargo build --release --features tauri/custom-protocol" }
 Get-Process ora-tray -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep 1
 
@@ -107,30 +132,36 @@ if ($LongIdleSeconds -gt 0) {
   Add-Row "Idle, tray only ($LongIdleSeconds s window)" (Snap) $cpu
 }
 
-# 2. Quick Capture (first WebView2 launch). Popovers hide when you click back into this
-#    terminal, so each "open" step samples the peak WHILE you have the window up.
-Pause-For "Next: after pressing Enter, press Ctrl+Shift+Space within 5 s and type 'Send deck to Yash Friday 5pm'. Leave the bar open for ~15 s."
-Add-Row "Quick Capture open (first WebView2 start, peak)" (Measure-Peak 15) "-"
-Pause-For "Press Enter in the Quick Capture bar to save it (it hides), then come back here."
+# 2-4. Window scenarios. The script watches for each window itself (by title), so it only
+#      measures while the window is really on screen. No need to touch this terminal.
+Say "Press Ctrl+Shift+Space now. The Quick Capture bar should appear. Type: Send deck to Yash Friday 5pm  (don't press Enter yet)"
+if (Wait-Window "Ora: Quick capture" $true) {
+  Write-Host "    Bar is open. Measuring for 15 s... keep it open." -ForegroundColor DarkGray
+  Add-Row "Quick Capture open (first WebView2 start, peak)" (Measure-Peak 15) "-"
+}
+Say "Now press Enter in the Quick Capture bar to save it."
+[void](Wait-Window "Ora: Quick capture" $false)
+Write-Host "    Saved. Measuring idle ($SettleSeconds s settle + $CpuWindow s)... don't touch Ora." -ForegroundColor DarkGray
 Start-Sleep $SettleSeconds
 $cpu = Measure-Cpu $CpuWindow
 Add-Row "Idle after Quick Capture (window hidden, webview kept)" (Snap) $cpu
 
-# 3. Tray panel
-Pause-For "Next: after pressing Enter, left-click the Ora tray icon within 5 s and leave the panel open for ~15 s."
-Add-Row "Tray panel open (peak)" (Measure-Peak 15) "-"
+Say "Left-click the Ora icon in the taskbar tray (near the clock, maybe under the ^ arrow). The panel should open."
+if (Wait-Window "Ora" $true) {
+  Write-Host "    Panel is open. Measuring for 10 s... keep it open." -ForegroundColor DarkGray
+  Add-Row "Tray panel open (peak)" (Measure-Peak 10) "-"
+}
+Say "In the panel, click Import (bottom left)."
+if (Wait-Window "Import promises · Ora" $true) {
+  Say "In the Import window click 'Email folder' and choose  C:\Users\shrus\ora-tray\test-data\emails  . Measuring for 30 s..."
+  Add-Row "Bulk import (peak while scanning test-data)" (Measure-Peak 30) "-"
+  Say "Close the Import window with its X."
+  [void](Wait-Window "Import promises · Ora" $false 300)
+}
+Write-Host "    Measuring final idle ($SettleSeconds s settle + $CpuWindow s)... don't touch Ora." -ForegroundColor DarkGray
 Start-Sleep $SettleSeconds
 $cpu = Measure-Cpu $CpuWindow
-Add-Row "Idle after panel + capture used (both hidden)" (Snap) $cpu
-
-# 4. Bulk import
-Pause-For "Open the panel, click Import. In the Import window, click 'Email folder' so the picker opens, but DON'T choose yet."
-Write-Host "    Now pick the test-data\emails folder (then import test-data\whatsapp_chat.txt too if you like). Sampling peak for 30 s..." -ForegroundColor Cyan
-Add-Row "Bulk import (peak while scanning test-data)" (Measure-Peak 30) "-"
-Pause-For "Close the Import window (X)."
-Start-Sleep $SettleSeconds
-$cpu = Measure-Cpu $CpuWindow
-Add-Row "Idle after Import closed (its webview destroyed)" (Snap) $cpu
+Add-Row "Idle after all windows used (panel + capture hidden, Import destroyed)" (Snap) $cpu
 
 Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue
 

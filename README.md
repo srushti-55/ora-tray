@@ -393,7 +393,7 @@ Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.
 **Re-run every row yourself:** [`scripts/measure.ps1`](scripts/measure.ps1) starts the release build and measures cold start, 30 s idle (add `-LongIdleSeconds 300` for the 5 min row), Quick Capture and the panel open (first WebView2 start), idle after use, and a bulk import of `test-data/`. It sums `ora-tray.exe` plus all its WebView2 child processes, pauses for the steps that need a human, and writes the table to `measurements.md`:
 
 ```powershell
-cd src-tauri; cargo build --release; cd ..
+cd src-tauri; cargo build --release --features tauri/custom-protocol; cd ..   # or: npm run tauri build
 powershell -ExecutionPolicy Bypass -File scripts\measure.ps1
 ```
 
