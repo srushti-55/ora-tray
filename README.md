@@ -465,8 +465,8 @@ $t0 = ($all | Measure-Object CPU -Sum).Sum; Start-Sleep 60; $t1 = ($all | ForEac
 
 | Platform | Installer | How you get it | Status |
 |---|---|---|---|
-| **Windows 10/11 x64** | `Ora Tray_0.1.0_x64-setup.exe` (NSIS, 3.8 MB) and `Ora Tray_0.1.0_x64_en-US.msi` (5.2 MB) | Attached to the GitHub Release, or build locally: `npm run tauri build` → `src-tauri/target/release/bundle/{nsis,msi}/` | ✅ Built and tested on Windows 11 (hotkey, tray panel, capture → save, Import window, import preview) |
-| **macOS 11+** | `Ora.Tray_0.1.0_x64.dmg` (Intel; runs on Apple Silicon through Rosetta) | GitHub Release (built by `release.yml`), or build on a Mac (steps below) | 🟡 Built in CI, and tests plus clippy pass on macOS. **Never run on a real Mac.** The native Apple Silicon build was cancelled twice because GitHub had no free arm64 runner |
+| **Windows 10/11 x64** | `Ora Tray_0.2.0_x64-setup.exe` (NSIS) and `Ora Tray_0.2.0_x64_en-US.msi` | Attached to the GitHub Release, or build locally: `npm run tauri build` → `src-tauri/target/release/bundle/{nsis,msi}/` | ✅ v0.1.0 built and tested on Windows 11 (hotkey, tray panel, capture → save, Import window, import preview). v0.2.0 (sync, freed hidden windows, single instance) is built by `release.yml`; its release binary was tested locally (panel, free-after-60 s) |
+| **macOS 11+** | `Ora.Tray_0.2.0_x64.dmg` (Intel; runs on Apple Silicon through Rosetta) | GitHub Release (built by `release.yml`), or build on a Mac (steps below) | 🟡 Built in CI, and tests plus clippy pass on macOS. **Never run on a real Mac.** The native Apple Silicon build was cancelled twice because GitHub had no free arm64 runner |
 | **Linux x64** | `.AppImage`, `.deb`, `.rpm` | GitHub Release (built by `release.yml`), or build on Linux (steps below) | 🟡 Built in CI, and tests plus clippy pass on Ubuntu 22.04. **Never run on a real desktop** |
 
 The installers are unsigned. Windows SmartScreen shows *"Windows protected your PC"* → **More info → Run anyway**. On macOS: right-click the app → **Open** the first time.
