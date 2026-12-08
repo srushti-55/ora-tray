@@ -387,8 +387,8 @@ $t0 = ($all | Measure-Object CPU -Sum).Sum; Start-Sleep 60; $t1 = ($all | ForEac
 | Platform | Installer | How you get it | Status |
 |---|---|---|---|
 | **Windows 10/11 x64** | `Ora Tray_0.1.0_x64-setup.exe` (NSIS, 3.8 MB) and `Ora Tray_0.1.0_x64_en-US.msi` (5.2 MB) | Attached to the GitHub Release, or build locally: `npm run tauri build` → `src-tauri/target/release/bundle/{nsis,msi}/` | ✅ Built and tested on Windows 11 (hotkey, tray panel, capture → save, Import window, import preview) |
-| **macOS 11+** (Apple Silicon and Intel) | `Ora Tray_0.1.0_aarch64.dmg`, `Ora Tray_0.1.0_x64.dmg` | `release.yml` on a `v*` tag, or build on a Mac (steps below) | ⚠️ Never built or run: no Mac was available (see [unfinished](#unfinished-work-known-bugs--limitations)) |
-| **Linux x64** | `.AppImage`, `.deb` | `release.yml` on a `v*` tag, or build on Linux (steps below) | ⚠️ Never built or run |
+| **macOS 11+** | `Ora.Tray_0.1.0_x64.dmg` (Intel; runs on Apple Silicon through Rosetta) | GitHub Release (built by `release.yml`), or build on a Mac (steps below) | 🟡 Built in CI, and tests plus clippy pass on macOS. **Never run on a real Mac.** The native Apple Silicon build was cancelled twice because GitHub had no free arm64 runner |
+| **Linux x64** | `.AppImage`, `.deb`, `.rpm` | GitHub Release (built by `release.yml`), or build on Linux (steps below) | 🟡 Built in CI, and tests plus clippy pass on Ubuntu 22.04. **Never run on a real desktop** |
 
 The installers are unsigned. Windows SmartScreen shows *"Windows protected your PC"* → **More info → Run anyway**. On macOS: right-click the app → **Open** the first time.
 
@@ -509,9 +509,9 @@ Code signing is wired but optional: add the `APPLE_*` secrets listed in the work
 These are honest notes, not a roadmap disguised as features.
 
 **Not verified**
-- **The macOS and Linux builds have never been compiled or run.** All development and testing happened on one Windows 11 machine. The code is cross-platform: Tauri, and `cfg`-gated notification code for each OS. `ci.yml` and `release.yml` build all three OSes, but **neither workflow has run yet**.
+- **macOS and Linux have only been tested in CI, never run on real machines.** All hands-on testing happened on one Windows 11 machine. In GitHub Actions, the full test suite and `clippy -D warnings` pass on macOS, Ubuntu and Windows, and `release.yml` produced the `.dmg`, `.AppImage`, `.deb` and `.rpm`. The macOS/Linux tray, hotkey and notification-button behaviour has not been seen working by a person.
 - **Benchmarks:** only *cold start* and *idle* were measured (17 MB, 0 % CPU). Idle over 5 minutes, Quick Capture with WebView2 running, and bulk import are not measured yet, and those WebView rows are the real test of the 200 MB budget.
-- **Notifications were not tested end to end** with a promise falling due in the installed app: the toast buttons, Done and Snooze. The scheduling logic is unit-tested, but the toast round trip isn't.
+- **Notifications, partly verified on Windows 11.** In the installed app, reminders fire at the due second as native toasts titled "Ora Tray" with **Done** and **Snooze 1 hour** buttons, and **Done** from the toast marks the promise done. **Snooze from the toast is not yet confirmed.** In automated tests every activation arrived as `"done"`, but real user input was happening at the same moment, so the result is inconclusive. Snoozing from the panel works.
 - `cargo clippy -D warnings` hasn't run locally (clippy isn't installed on the dev machine); CI runs it.
 
 **Bugs found in live testing (fixed)**
@@ -523,6 +523,9 @@ These are kept here because they shipped in an earlier build:
 Both were found by driving the release build with synthetic input, reading window state through Win32, and inspecting each WebView over the DevTools protocol. Unit tests can't catch this class of bug, and there is **no automated UI test suite** yet.
 
 **Known bugs (open)**
+- **More than one copy of the app can run.** Starting Ora again while it's already in the tray launches a second copy. The copies fight over the global hotkey and each adds a tray icon, so it looks as if the app "doesn't open". *Fix planned:* `tauri-plugin-single-instance`, so a second launch just opens the panel of the running copy.
+- **Dot-separated times aren't parsed.** `message Thejas at 12.53` saves *"Message thejas .53"* due **12:00**: the parser reads "12" as an hour and leaves ".53" in the text. Colons (`12:53`), `5pm` and `in 2 minutes` work.
+- **Business messages can look like promises.** An automated *"We'll send you a reminder one day before your appointment"* from a clinic was extracted as *your* promise (Medium, 75 %). The rules don't know who "we" is. Review & Confirm is the safeguard, and the AI extractor is the long-term fix.
 - **Re-importing the same file creates duplicates.** De-duplication works within one import but not against promises already saved.
 - **"tom" is not read as "tomorrow".** This is deliberate, so "Email Tom" isn't a date, but Indian-English users often type *"call X tom 2pm"*, and the word stays in the text with no date.
 
