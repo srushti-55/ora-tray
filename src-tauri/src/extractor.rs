@@ -211,7 +211,7 @@ static HINGLISH_TIME: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     .collect()
 });
 
-fn hinglish_to_english(s: &str) -> String {
+pub(crate) fn hinglish_to_english(s: &str) -> String {
     HINGLISH_TIME
         .iter()
         .fold(s.to_owned(), |acc, (re, rep)| re.replace_all(&acc, *rep).into_owned())

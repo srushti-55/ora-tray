@@ -70,6 +70,11 @@ export interface SyncStatus {
   last_error: string | null;
 }
 
+export interface SuggestedFolder {
+  label: string;
+  path: string;
+}
+
 export const api = {
   previewQuickCapture: (input: string) => invoke<ParsedCapture>("preview_quick_capture", { input }),
   saveQuickCapture: (input: string) => invoke<OraPromise>("save_quick_capture", { input }),
@@ -82,6 +87,7 @@ export const api = {
   importConfirm: (items: ConfirmItem[]) => invoke<number>("import_confirm", { items }),
   openSync: () => invoke<void>("open_sync"),
   syncStatus: () => invoke<SyncStatus>("sync_status"),
+  syncSuggestFolders: () => invoke<SuggestedFolder[]>("sync_suggest_folders"),
   /** Returns the pairing code to enter on the other device. */
   syncCreate: (folder: string) => invoke<string>("sync_create", { folder }),
   syncJoin: (folder: string, code: string) => invoke<SyncStatus>("sync_join", { folder, code }),

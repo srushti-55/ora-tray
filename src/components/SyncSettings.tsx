@@ -1,7 +1,15 @@
 // Device sync: pair devices with a code, sync through a folder they share.
 // The folder only ever holds encrypted files; Ora itself makes no network connection.
 import { useCallback, useEffect, useState } from "react";
-import { api, errorMessage, onPromisesChanged, onWindowShown, subscribe, type SyncStatus } from "../lib/api";
+import {
+  api,
+  errorMessage,
+  onPromisesChanged,
+  onWindowShown,
+  subscribe,
+  type SuggestedFolder,
+  type SyncStatus,
+} from "../lib/api";
 import { CheckIcon, SyncIcon } from "./icons";
 
 const LABEL = "sync";
@@ -120,6 +128,13 @@ function Setup(props: { busy: boolean; onCreate: (folder: string) => void; onJoi
   const [mode, setMode] = useState<"create" | "join">("create");
   const [folder, setFolder] = useState("");
   const [code, setCode] = useState("");
+  const [suggested, setSuggested] = useState<SuggestedFolder[]>([]);
+  useEffect(() => {
+    void api.syncSuggestFolders().then((s) => {
+      setSuggested(s);
+      if (s.length > 0) setFolder((f) => f || s[0].path);
+    }, () => setSuggested([]));
+  }, []);
   const tab = (m: typeof mode, label: string) => (
     <button
       onClick={() => setMode(m)}
@@ -139,6 +154,20 @@ function Setup(props: { busy: boolean; onCreate: (folder: string) => void; onJoi
       </div>
 
       <label className="mt-5 block text-[12px] font-medium text-neutral-600 dark:text-neutral-300">Shared folder</label>
+      {suggested.length > 0 && (
+        <div className="mt-1.5 flex flex-wrap gap-1.5">
+          {suggested.map((s) => (
+            <button
+              key={s.path}
+              onClick={() => setFolder(s.path)}
+              className={`btn-chip ${folder === s.path ? "border-violet-500/50 bg-violet-500/10 text-violet-700 dark:text-violet-300" : ""}`}
+              title={s.path}
+            >
+              {s.label}
+            </button>
+          ))}
+        </div>
+      )}
       <input
         className={`${input} mt-1.5 font-mono`}
         placeholder={navigator.userAgent.includes("Windows") ? "C:\\Users\\you\\Dropbox\\Ora" : "/Users/you/Dropbox/Ora"}
@@ -147,8 +176,9 @@ function Setup(props: { busy: boolean; onCreate: (folder: string) => void; onJoi
         spellCheck={false}
       />
       <p className="mt-1.5 text-[11.5px] text-neutral-500">
-        Full path to a folder inside Dropbox, OneDrive, iCloud Drive or Syncthing (or a USB stick). Use the same shared
-        folder on every device.
+        {suggested.length > 0
+          ? "Found on this computer. An “Ora” folder is created inside it. Pick the same cloud folder on every device."
+          : "Full path to a folder inside Dropbox, OneDrive, iCloud Drive or Syncthing (or a USB stick). Use the same shared folder on every device."}
       </p>
 
       {mode === "join" && (

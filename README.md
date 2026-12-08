@@ -345,7 +345,6 @@ On the fixtures, `test-data/whatsapp_chat.txt` yields **exactly the 10** real co
 | Case | Current behaviour | Why it's hard for rules |
 |---|---|---|
 | **"next Friday"** said on a Monday | → *this* week's Friday (never today) | Speakers split between "the coming Friday" and "Friday of next week"; we pick one rule and document it |
-| **Hinglish dates in Quick Capture**: `report kal tak` typed in the bar | `kal tak` stays in the text, **no date** | Hinglish normalisation lives in the extractor, not in `parse_capture`. Easy fix: run `hinglish_to_english` in the quick-capture command too |
 | `kal` meaning **yesterday** (`kal bheja tha`) | Only reached when a future-tense trigger is present, so it is usually harmless; a mixed sentence would mis-date | Needs tense agreement across the clause |
 | Promise split across messages (`Will do` replying to `Can you send the deck?`) | `will do` alone is dropped (confidence 0.35) | Needs conversational context |
 | Numeric dates `12/03` | Not parsed | DD/MM vs MM/DD is locale-dependent; the WhatsApp importer detects order per file, but a single quick-capture line can't |
@@ -383,7 +382,7 @@ Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.
 |---|---|---|---|---|---|
 | **Cold start**: tray icon only, sampled 10 s after launch | 1 | **17.0 MB** | 3.7 MB | 0.078 CPU-s total for the whole startup (DB unlock, migrations, tray, hotkey, notifier) | ✅ measured |
 | **Idle**: 30 s window, from 10 s to 40 s after launch | 1 | **17.0 MB** | 3.8 MB | **0.000 CPU-s → 0.00 %** | ✅ measured |
-| **Idle 5 min** | | | | | ⏳ not yet measured. Run the script below with `-CpuWindow 300` |
+| **Idle 5 min**: 300 s window, re-measured on the sync build (2026-12-08, binary 11.8 MB) | 1 | **17.3 MB** | 3.8 MB | **0.000 CPU-s in 300 s → 0.00 %** | ✅ measured |
 | **Quick Capture** open (first WebView2 launch) | | | | | ⏳ not yet measured. Needs the hotkey pressed by hand; WebView2 adds its own browser/GPU/renderer processes |
 | **Bulk import**: `test-data/` (50 chat messages + 12 emails) in the Import window | | | | | ⏳ not yet measured |
 
@@ -391,8 +390,15 @@ Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.
 - **RAM:** 17 MB at idle is **8.5 % of the 200 MB budget**. The budget's real test is the WebView rows, which are still to be measured.
 - **CPU:** idle is effectively **0 %**. The process used *no measurable CPU time* in 30 s (the counter didn't move from 0.078 s), which is what an event-driven loop with no timers should do.
 
+**Re-run every row yourself:** [`scripts/measure.ps1`](scripts/measure.ps1) starts the release build and measures cold start, 30 s idle (add `-LongIdleSeconds 300` for the 5 min row), Quick Capture and the panel open (first WebView2 start), idle after use, and a bulk import of `test-data/`. It sums `ora-tray.exe` plus all its WebView2 child processes, pauses for the steps that need a human, and writes the table to `measurements.md`:
+
+```powershell
+cd src-tauri; cargo build --release; cd ..
+powershell -ExecutionPolicy Bypass -File scripts\measure.ps1
+```
+
 <details>
-<summary>Measurement script used (PowerShell)</summary>
+<summary>Original quick script used for the first two rows (PowerShell)</summary>
 
 ```powershell
 param([string]$Exe = ".\src-tauri\target\release\ora-tray.exe", [int]$IdleSeconds = 10, [int]$CpuWindow = 30)
@@ -584,10 +590,12 @@ These are kept here because they shipped in an earlier build:
 - **Clicking Import froze the whole app** (tray, hotkey, everything). Window-creating commands were synchronous, and building a WebView2 from a sync command deadlocks the main thread on Windows. *Fix:* `open_import` and `open_quick_capture` are now `async`.
 - **Every popover vanished on its first open.** The window was shown and then hidden 16 ms later. WebView2 taking focus inside the new window was reported as "window lost focus", which triggered hide-on-blur. *Fix:* wait 80 ms, then hide only if the OS foreground window is really someone else's (`windows::owns_foreground`).
 
-Both were found by driving the release build with synthetic input, reading window state through Win32, and inspecting each WebView over the DevTools protocol. Unit tests can't catch this class of bug, and there is **no automated UI test suite** yet.
+- **More than one copy of the app could run.** Starting Ora again while it was already in the tray launched a second copy, which fought over the hotkey and added a second tray icon. *Fix:* `tauri-plugin-single-instance`; a second launch now exits and opens the running copy's panel.
+- **Hinglish dates were ignored in Quick Capture** (`report kal tak` saved with no date). *Fix:* Quick Capture runs the same Hinglish normaliser as the importer (`parser::parse_quick_capture`); tested in `quick_capture_understands_hinglish_dates`.
+
+The first two were found by driving the release build with synthetic input, reading window state through Win32, and inspecting each WebView over the DevTools protocol. Unit tests can't catch this class of bug, and there is **no automated UI test suite** yet.
 
 **Known bugs (open)**
-- **More than one copy of the app can run.** Starting Ora again while it's already in the tray launches a second copy. The copies fight over the global hotkey and each adds a tray icon, so it looks as if the app "doesn't open". *Fix planned:* `tauri-plugin-single-instance`, so a second launch just opens the panel of the running copy.
 - **Dot-separated times aren't parsed.** `message Thejas at 12.53` saves *"Message thejas .53"* due **12:00**: the parser reads "12" as an hour and leaves ".53" in the text. Colons (`12:53`), `5pm` and `in 2 minutes` work.
 - **Business messages can look like promises.** An automated *"We'll send you a reminder one day before your appointment"* from a clinic was extracted as *your* promise (Medium, 75 %). The rules don't know who "we" is. Review & Confirm is the safeguard, and the AI extractor is the long-term fix.
 - **Re-importing the same file creates duplicates.** De-duplication works within one import but not against promises already saved.
@@ -600,7 +608,6 @@ Both were found by driving the release build with synthetic input, reading windo
 - Each pending macOS/Linux reminder parks one OS thread in `wait_for_action` (blocked, not spinning) until it is clicked or dismissed.
 
 **Parsing / extraction**: see [what the rules miss](#what-the-rules-miss-deliberately-or-not). The most visible gaps:
-- Hinglish dates typed into **Quick Capture** aren't parsed (the extractor's normaliser isn't applied there yet).
 - "next Friday" always means the coming Friday.
 - A promise split across two messages isn't detected.
 
@@ -608,7 +615,7 @@ Both were found by driving the release build with synthetic input, reading windo
 - No editing of an existing promise's text or date in the panel (only Done / Snooze); no delete in the UI.
 - Group-chat imports don't infer the recipient; pick or type it in Review.
 - The tray tooltip's overdue count refreshes on any change, when the panel opens, and when the notifier wakes at a due time. A promise that becomes overdue while the notifier sleeps toward a *later* item updates at that next wake.
-- Device sync has no QR pairing, no in-place key rotation and no folder picker (paste the path). It hasn't been tried on two physical machines yet. See [its limits](#3-cross-device-sync-pairing-encryption-conflicts).
+- Device sync has no QR pairing and no in-place key rotation. Folders are offered from the OneDrive, Dropbox, iCloud, Google Drive and Syncthing folders found on the machine; anything else is pasted as a path. It hasn't been tried on two physical machines yet. See [its limits](#3-cross-device-sync-pairing-encryption-conflicts).
 - No key-rotation or export/backup flow yet. Losing the keychain entry means losing the data, by design.
 - The global shortcut may already be taken (some IMEs use `Ctrl+Shift+Space`). The app logs this and keeps running; it isn't configurable yet.
 - Windows installers are unsigned.

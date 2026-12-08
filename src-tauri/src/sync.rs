@@ -509,13 +509,60 @@ fn check_code_matches(folder: &Path, me: &str, key: &[u8; KEY_BYTES]) -> SyncRes
     }
 }
 
+/// An absolute path to a folder. A missing last component is created (e.g. `…\OneDrive\Ora`),
+/// but never a whole tree, so a typo can't scatter folders across the disk.
 fn validate_folder(folder: &str) -> SyncResult<PathBuf> {
     let path = PathBuf::from(folder.trim().trim_matches('"'));
-    if path.is_absolute() && path.is_dir() {
-        Ok(path)
-    } else {
-        Err(SyncError::BadFolder)
+    if !path.is_absolute() {
+        return Err(SyncError::BadFolder);
     }
+    if !path.is_dir() {
+        if path.parent().is_some_and(Path::is_dir) && !path.exists() {
+            std::fs::create_dir(&path)?;
+        } else {
+            return Err(SyncError::BadFolder);
+        }
+    }
+    Ok(path)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SuggestedFolder {
+    /// e.g. "OneDrive", "Dropbox".
+    pub label: String,
+    /// `<cloud folder>/Ora`. Created on use.
+    pub path: String,
+}
+
+/// Cloud-synced folders that exist on this machine. Only well-known locations are probed
+/// (no directory walk), so this is instant.
+fn suggested_folders(home: Option<PathBuf>, env: impl Fn(&str) -> Option<String>) -> Vec<SuggestedFolder> {
+    let mut candidates: Vec<(&str, PathBuf)> = Vec::new();
+    for (label, var) in [("OneDrive", "OneDriveConsumer"), ("OneDrive", "OneDrive"), ("OneDrive (work)", "OneDriveCommercial")] {
+        if let Some(v) = env(var).filter(|v| !v.is_empty()) {
+            candidates.push((label, PathBuf::from(v)));
+        }
+    }
+    if let Some(home) = home {
+        candidates.extend([
+            ("Dropbox", home.join("Dropbox")),
+            ("iCloud Drive", home.join("iCloudDrive")),
+            ("iCloud Drive", home.join("Library/Mobile Documents/com~apple~CloudDocs")),
+            ("Google Drive", home.join("Google Drive")),
+            ("Syncthing", home.join("Sync")),
+        ]);
+    }
+    let mut out: Vec<SuggestedFolder> = Vec::new();
+    for (label, base) in candidates {
+        if !base.is_dir() {
+            continue;
+        }
+        let path = base.join("Ora").to_string_lossy().into_owned();
+        if !out.iter().any(|s| s.path == path) {
+            out.push(SuggestedFolder { label: label.to_owned(), path });
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -680,6 +727,11 @@ fn status(db: &Db, syncer: &Syncer) -> Result<SyncStatus, String> {
         last_sync_at: last.at,
         last_error: last.error,
     })
+}
+
+#[tauri::command]
+pub fn sync_suggest_folders(app: AppHandle) -> Vec<SuggestedFolder> {
+    suggested_folders(app.path().home_dir().ok(), |k| std::env::var(k).ok())
 }
 
 #[tauri::command]
@@ -907,6 +959,28 @@ mod tests {
         assert!(decode_pairing_code("").is_err());
         assert!(decode_pairing_code(&format!("{}X", code.as_str())).is_err());
         assert!(decode_pairing_code("U").is_err());
+    }
+
+    #[test]
+    fn folder_suggestions_and_creation() {
+        let tmp = TempDir::new();
+        let home = tmp.0.clone();
+        std::fs::create_dir_all(home.join("Dropbox")).unwrap();
+        let onedrive = home.join("OneDrive - Personal");
+        std::fs::create_dir_all(&onedrive).unwrap();
+        let od = onedrive.to_string_lossy().into_owned();
+        let env = move |k: &str| (k == "OneDrive").then(|| od.clone());
+
+        let s = suggested_folders(Some(home.clone()), env);
+        let labels: Vec<_> = s.iter().map(|x| x.label.as_str()).collect();
+        assert_eq!(labels, ["OneDrive", "Dropbox"], "only folders that exist");
+        assert!(s[1].path.ends_with("Ora"));
+
+        // The suggested "Ora" subfolder is created on use; a deeper missing path is refused.
+        let made = validate_folder(&s[1].path).unwrap();
+        assert!(made.is_dir());
+        assert!(validate_folder(&home.join("nope/deeper").to_string_lossy()).is_err());
+        assert!(validate_folder("relative/path").is_err());
     }
 
     // ---- Two devices, end to end --------------------------------------------

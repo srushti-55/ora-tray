@@ -97,10 +97,17 @@ pub fn snooze_target<Tz: TimeZone>(option: SnoozeOption, now: &DateTime<Tz>) -> 
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+/// What the Quick Capture bar runs: Hinglish time words ("kal tak", "parso", "shaam ko")
+/// are normalised to English first, the same way the import extractor does, then parsed.
+/// Pure, like `parse_capture`.
+pub fn parse_quick_capture<Tz: TimeZone>(input: &str, now: &DateTime<Tz>) -> ParsedCapture {
+    parse_capture(&crate::extractor::hinglish_to_english(input), now)
+}
+
 /// Live preview while typing. Cheap (a few µs), so it runs on every keystroke.
 #[tauri::command]
 pub fn preview_quick_capture(input: String) -> ParsedCapture {
-    parse_capture(truncate_chars(&input, MAX_INPUT_CHARS), &Local::now())
+    parse_quick_capture(truncate_chars(&input, MAX_INPUT_CHARS), &Local::now())
 }
 
 /// Parse and store a promise. Errors are user-facing strings.
@@ -109,7 +116,7 @@ pub fn save_quick_capture(app: AppHandle, db: State<'_, Db>, input: String) -> R
     if input.chars().count() > MAX_INPUT_CHARS {
         return Err(format!("Keep it under {MAX_INPUT_CHARS} characters."));
     }
-    let parsed = parse_capture(&input, &Local::now());
+    let parsed = parse_quick_capture(&input, &Local::now());
     if parsed.text.is_empty() {
         return Err("Type what you promised, e.g. \"Send deck to Yash Friday 5pm\".".into());
     }
@@ -722,6 +729,20 @@ mod tests {
         assert_eq!(parse("call mum tomorrow").text, "Call mum");
         assert_eq!(due("pay rent day after tomorrow"), Some(at(2026, 12, 11, 17, 0)));
         assert_eq!(parse("pay rent day after tomorrow").text, "Pay rent");
+    }
+
+    #[test]
+    fn quick_capture_understands_hinglish_dates() {
+        let now = wed_10am();
+        let tz = tz();
+        let due = |s: &str| parse_quick_capture(s, &now).due_at.map(|t| tz.timestamp_opt(t, 0).unwrap());
+        assert_eq!(due("report kal tak"), Some(at(2026, 12, 10, 17, 0)));
+        assert_eq!(parse_quick_capture("report kal tak", &now).text, "Report");
+        assert_eq!(due("contract parso tak"), Some(at(2026, 12, 11, 17, 0)));
+        assert_eq!(due("deck kal subah"), Some(at(2026, 12, 10, 9, 0)));
+        assert_eq!(due("invoice aaj raat tak"), Some(at(2026, 12, 9, 20, 0)));
+        // English input is unchanged.
+        assert_eq!(parse_quick_capture("Send deck to Yash Friday 5pm", &now), parse("Send deck to Yash Friday 5pm"));
     }
 
     #[test]

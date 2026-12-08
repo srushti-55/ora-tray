@@ -15,7 +15,15 @@ pub const CAPTURE_SHORTCUT: &str = "CommandOrControl+Shift+Space";
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Must be the first plugin. A second launch (e.g. clicking the Start-menu entry while
+    // Ora is already in the tray) exits at once and opens the running copy's panel instead
+    // of adding a second tray icon that fights over the hotkey.
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        windows::toggle_panel(app, None);
+    }));
+    builder
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             // Tray-only app: no Dock icon, no app menu on macOS.
@@ -52,6 +60,7 @@ pub fn run() {
             commands::open_import,
             commands::open_sync,
             sync::sync_status,
+            sync::sync_suggest_folders,
             sync::sync_create,
             sync::sync_join,
             sync::sync_now,
