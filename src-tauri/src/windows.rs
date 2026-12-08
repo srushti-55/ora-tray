@@ -2,8 +2,14 @@
 //!
 //! Both are declared in `tauri.conf.json` with `"create": false` and built lazily the first
 //! time they are needed. At boot there is no webview at all, only the Rust core and the tray
-//! icon, which keeps idle RAM minimal. Once built, a window is hidden rather than destroyed,
-//! so later opens are instant.
+//! icon, which keeps idle RAM minimal.
+//!
+//! **Warm, then freed.** A hidden popover stays alive for [`KEEP_WARM`], so reopening it
+//! straight away is instant. If it isn't reopened in that time it is destroyed, and once no
+//! window is left WebView2 shuts its processes down. Measured: ~17 MB idle with no window vs
+//! ~210 MB private / ~417 MB working set while one hidden webview was kept forever, which
+//! broke the 200 MB idle budget. One one-shot timer per hide, cancelled by a generation
+//! counter: no polling.
 //!
 //! Both auto-hide when they lose focus, like native menu-bar popovers.
 
@@ -36,6 +42,9 @@ const REOPEN_GUARD: Duration = Duration::from_millis(300);
 /// it (see the blur handler in `get_or_create`).
 const BLUR_SETTLE: Duration = Duration::from_millis(80);
 
+/// How long a hidden popover keeps its webview before it is destroyed to free memory.
+pub const KEEP_WARM: Duration = Duration::from_secs(60);
+
 /// Is this window still the one the user is interacting with?
 ///
 /// Windows: the OS foreground window is the ground truth, and it stays our top-level
@@ -57,9 +66,27 @@ fn owns_foreground<R: Runtime>(w: &WebviewWindow<R>) -> bool {
 #[derive(Default)]
 pub struct WindowState {
     blur_hidden_at: Mutex<HashMap<String, Instant>>,
+    /// Bumped on every show and every hide. A pending destroy only fires if nothing happened
+    /// to the window since it was armed.
+    generation: Mutex<HashMap<String, u64>>,
 }
 
 impl WindowState {
+    fn bump(&self, label: &str) -> u64 {
+        let Ok(mut m) = self.generation.lock() else { return 0 };
+        let g = m.entry(label.to_owned()).or_insert(0);
+        *g = g.wrapping_add(1);
+        *g
+    }
+
+    fn is_current(&self, label: &str, generation: u64) -> bool {
+        self.generation
+            .lock()
+            .ok()
+            .and_then(|m| m.get(label).copied())
+            .is_some_and(|g| g == generation)
+    }
+
     fn mark_blur_hidden(&self, label: &str) {
         if let Ok(mut m) = self.blur_hidden_at.lock() {
             m.insert(label.to_owned(), Instant::now());
@@ -112,6 +139,7 @@ pub fn show_sync<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
 fn show_regular<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<()> {
     if let Some(panel) = app.get_webview_window(PANEL) {
         panel.hide()?;
+        free_later(app, &panel);
     }
     let w = get_or_create(app, label)?;
     if !w.is_visible()? {
@@ -130,6 +158,7 @@ pub fn show_capture<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     let w = get_or_create(app, CAPTURE)?;
     if let Some(panel) = app.get_webview_window(PANEL) {
         panel.hide()?;
+        free_later(app, &panel);
     }
     place_spotlight(&w, 0.28)?;
     reveal(app, &w)
@@ -152,7 +181,9 @@ fn toggle<R: Runtime>(
 ) -> tauri::Result<()> {
     let w = get_or_create(app, label)?;
     if w.is_visible()? {
-        return w.hide();
+        w.hide()?;
+        free_later(app, &w);
+        return Ok(());
     }
     if app.state::<WindowState>().just_blur_hidden(label) {
         return Ok(()); // the user clicked the tray icon to close the panel
@@ -162,6 +193,7 @@ fn toggle<R: Runtime>(
 }
 
 fn reveal<R: Runtime>(app: &AppHandle<R>, w: &WebviewWindow<R>) -> tauri::Result<()> {
+    app.state::<WindowState>().bump(w.label()); // cancels a pending destroy
     w.show()?;
     w.set_focus()?;
     app.emit_to(w.label(), EVENT_SHOWN, w.label())?; // payload = label, so listeners can filter
@@ -208,16 +240,39 @@ fn get_or_create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<W
                     let _ = win.hide();
                     handle.state::<WindowState>().mark_blur_hidden(win.label());
                 }
+                // Also covers hides done by the UI itself (Enter / Escape call `hide()` from
+                // JS, which arrives here as a focus loss): any hidden popover gets freed later.
+                if !win.is_visible().unwrap_or(true) {
+                    free_later(&handle, &win);
+                }
             });
         }
         WindowEvent::CloseRequested { api, .. } => {
-            // Alt+F4 & co. hide instead of destroying, so the next open is instant.
+            // Alt+F4 & co. hide instead of destroying, so reopening soon is instant.
             api.prevent_close();
             let _ = win.hide();
+            free_later(&handle, &win);
         }
         _ => {}
     });
     Ok(w)
+}
+
+/// Destroy a hidden popover after [`KEEP_WARM`] unless it is shown (or hidden again) first.
+/// The next open rebuilds it from `tauri.conf.json` via `get_or_create`.
+fn free_later<R: Runtime>(app: &AppHandle<R>, w: &WebviewWindow<R>) {
+    let generation = app.state::<WindowState>().bump(w.label());
+    let (app, w) = (app.clone(), w.clone());
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(KEEP_WARM).await;
+        let still_hidden = !w.is_visible().unwrap_or(true);
+        if still_hidden
+            && app.state::<WindowState>().is_current(w.label(), generation)
+            && let Err(e) = w.destroy()
+        {
+            eprintln!("[ora] could not free hidden window {}: {e}", w.label());
+        }
+    });
 }
 
 /// The usable area of the monitor containing `(x, y)` (excluding taskbar/menu bar).
@@ -269,4 +324,22 @@ fn place_spotlight<R: Runtime>(w: &WebviewWindow<R>, from_top: f64) -> tauri::Re
     let y = area.position.y
         + ((f64::from(area.size.height) * from_top) - f64::from(win.height) / 2.0).max(0.0) as i32;
     w.set_position(PhysicalPosition::new(x, y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_show_or_new_hide_cancels_a_pending_destroy() {
+        let st = WindowState::default();
+        let armed = st.bump(PANEL);
+        assert!(st.is_current(PANEL, armed));
+        st.bump(PANEL); // shown again (or re-hidden, which arms a newer timer)
+        assert!(!st.is_current(PANEL, armed));
+        // Labels are independent.
+        let cap = st.bump(CAPTURE);
+        st.bump(PANEL);
+        assert!(st.is_current(CAPTURE, cap));
+    }
 }

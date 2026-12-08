@@ -383,11 +383,20 @@ Measured on the **release binary** (`src-tauri/target/release/ora-tray.exe`, 11.
 | **Cold start**: tray icon only, sampled 10 s after launch | 1 | **17.0 MB** | 3.7 MB | 0.078 CPU-s total for the whole startup (DB unlock, migrations, tray, hotkey, notifier) | ✅ measured |
 | **Idle**: 30 s window, from 10 s to 40 s after launch | 1 | **17.0 MB** | 3.8 MB | **0.000 CPU-s → 0.00 %** | ✅ measured |
 | **Idle 5 min**: 300 s window, re-measured on the sync build (2026-12-08, binary 11.8 MB) | 1 | **17.3 MB** | 3.8 MB | **0.000 CPU-s in 300 s → 0.00 %** | ✅ measured |
-| **Quick Capture** open (first WebView2 launch) | | | | | ⏳ not yet measured. Needs the hotkey pressed by hand; WebView2 adds its own browser/GPU/renderer processes |
+| **Tray panel open** (first WebView2 start: browser, GPU, renderer, utility, crashpad) | 7 | 389 MB | **197 MB** | n/a (active use) | ✅ measured 2026-12-08 |
+| **Idle, panel hidden ~20 s ago** (kept warm for instant reopen) | 7 | 388 MB | **195 MB** | n/a | ✅ measured |
+| **Idle, panel hidden ~75 s ago** (webview freed after `KEEP_WARM` = 60 s) | **1** | **37.8 MB** | **6.7 MB** | n/a | ✅ measured |
+| Panel reopened after being freed (window rebuilt from config) | 7 | 395 MB | 200 MB | n/a | ✅ measured, panel shown correctly |
+| **Quick Capture** open | | | | | ⏳ not yet measured by hand. Same WebView2 stack as the panel, so expect about the same |
 | **Bulk import**: `test-data/` (50 chat messages + 12 emails) in the Import window | | | | | ⏳ not yet measured |
 
+The window rows were measured on the release build with the UI embedded (`--features tauri/custom-protocol`), opening the panel by launching the app a second time (single-instance hands it to the running copy) so no human timing was involved.
+
 **Against the budget:**
-- **RAM:** 17 MB at idle is **8.5 % of the 200 MB budget**. The budget's real test is the WebView rows, which are still to be measured.
+- **RAM, idle:** 17 MB before any window is opened and **6.7 MB private / 38 MB working set once windows have been used and freed**: well under 200 MB.
+- **RAM, while a window is open:** about 197 MB private (389 MB working set). Almost all of it is WebView2's own processes. That's active use, not idle, but it is close to the budget.
+- **A bug the measurements caught:** the first build kept hidden windows alive forever, so after *one* use Ora idled at ~195–210 MB private (~417 MB working set) for good, **over budget**. *Fix:* a hidden popover is kept warm for 60 s (reopening immediately stays instant) and then destroyed. When no window is left, WebView2 shuts its processes down (`windows::free_later`: one one-shot timer per hide, cancelled by a generation counter; no polling). Trade-off: opening a window after more than 60 s pays WebView2's cold start again (well under a second).
+- **Working set vs private:** working set double-counts DLL pages shared between WebView2 processes (and with Edge), so private bytes is the fairer number for "how much RAM Ora costs". Both are shown.
 - **CPU:** idle is effectively **0 %**. The process used *no measurable CPU time* in 30 s (the counter didn't move from 0.078 s), which is what an event-driven loop with no timers should do.
 
 **Re-run every row yourself:** [`scripts/measure.ps1`](scripts/measure.ps1) starts the release build and measures cold start, 30 s idle (add `-LongIdleSeconds 300` for the 5 min row), Quick Capture and the panel open (first WebView2 start), idle after use, and a bulk import of `test-data/`. It sums `ora-tray.exe` plus all its WebView2 child processes, pauses for the steps that need a human, and writes the table to `measurements.md`:
@@ -592,6 +601,8 @@ These are kept here because they shipped in an earlier build:
 
 - **More than one copy of the app could run.** Starting Ora again while it was already in the tray launched a second copy, which fought over the hotkey and added a second tray icon. *Fix:* `tauri-plugin-single-instance`; a second launch now exits and opens the running copy's panel.
 - **Hinglish dates were ignored in Quick Capture** (`report kal tak` saved with no date). *Fix:* Quick Capture runs the same Hinglish normaliser as the importer (`parser::parse_quick_capture`); tested in `quick_capture_understands_hinglish_dates`.
+
+- **Idle RAM went over budget after one use.** Hidden popovers kept their WebView2 alive forever, so Ora idled at ~195–210 MB private (~417 MB working set) once the panel or Quick Capture had been opened. Found by `scripts/measure.ps1`. *Fix:* keep a hidden popover warm for 60 s, then destroy it; idle drops back to 6.7 MB private (see [Resource footprint](#resource-footprint)).
 
 The first two were found by driving the release build with synthetic input, reading window state through Win32, and inspecting each WebView over the DevTools protocol. Unit tests can't catch this class of bug, and there is **no automated UI test suite** yet.
 

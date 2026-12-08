@@ -91,7 +91,7 @@ Add-Type -Namespace Ora -Name Win -MemberDefinition @"
 "@
 
 function Test-WindowVisible([string]$title) {
-  $h = [Ora.Win]::FindWindow($null, $title)
+  $h = [Ora.Win]::FindWindow([NullString]::Value, $title)  # $null would become "" and match nothing
   ($h -ne [System.IntPtr]::Zero) -and [Ora.Win]::IsWindowVisible($h)
 }
 
@@ -104,6 +104,12 @@ function Wait-Window([string]$title, [bool]$visible, [int]$timeoutSec = 120) {
   }
   Write-Host "    (timed out waiting; this row may not be valid)" -ForegroundColor Red
   $false
+}
+
+# Hidden popovers keep their webview for 60 s (windows.rs KEEP_WARM), then free it.
+function Wait-Freed([datetime]$since) {
+  $left = 75 - ((Get-Date) - $since).TotalSeconds
+  if ($left -gt 0) { Start-Sleep -Seconds ([int][math]::Ceiling($left)) }
 }
 
 function Say([string]$what) {
@@ -141,10 +147,14 @@ if (Wait-Window "Ora: Quick capture" $true) {
 }
 Say "Now press Enter in the Quick Capture bar to save it."
 [void](Wait-Window "Ora: Quick capture" $false)
-Write-Host "    Saved. Measuring idle ($SettleSeconds s settle + $CpuWindow s)... don't touch Ora." -ForegroundColor DarkGray
+$hiddenAt = Get-Date
+Write-Host "    Saved. Measuring idle for ~2 min (warm, then freed)... don't touch Ora." -ForegroundColor DarkGray
 Start-Sleep $SettleSeconds
 $cpu = Measure-Cpu $CpuWindow
-Add-Row "Idle after Quick Capture (window hidden, webview kept)" (Snap) $cpu
+Add-Row "Idle, Quick Capture hidden < 60 s ago (kept warm)" (Snap) $cpu
+Wait-Freed $hiddenAt
+$cpu = Measure-Cpu $CpuWindow
+Add-Row "Idle, Quick Capture hidden > 60 s ago (webview freed)" (Snap) $cpu
 
 Say "Left-click the Ora icon in the taskbar tray (near the clock, maybe under the ^ arrow). The panel should open."
 if (Wait-Window "Ora" $true) {
@@ -158,10 +168,10 @@ if (Wait-Window "Import promises · Ora" $true) {
   Say "Close the Import window with its X."
   [void](Wait-Window "Import promises · Ora" $false 300)
 }
-Write-Host "    Measuring final idle ($SettleSeconds s settle + $CpuWindow s)... don't touch Ora." -ForegroundColor DarkGray
-Start-Sleep $SettleSeconds
+Write-Host "    Measuring final idle (~2 min)... don't touch Ora." -ForegroundColor DarkGray
+Wait-Freed (Get-Date)
 $cpu = Measure-Cpu $CpuWindow
-Add-Row "Idle after all windows used (panel + capture hidden, Import destroyed)" (Snap) $cpu
+Add-Row "Idle after every window was used, > 60 s later (all webviews freed)" (Snap) $cpu
 
 Stop-Process -Id $proc.Id -ErrorAction SilentlyContinue
 

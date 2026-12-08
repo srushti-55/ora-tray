@@ -91,7 +91,7 @@ pub trait PromiseExtractor: Send + Sync {
 | `src/App.tsx` | One bundle; renders `TrayPanel`, `QuickCapture` or `ImportReview` by window label |
 | `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
 
-- Windows are declared in `tauri.conf.json` with `"create": false, "visible": false` and built on first use, then hidden (never destroyed). At boot there is **no webview**.
+- Windows are declared in `tauri.conf.json` with `"create": false, "visible": false` and built on first use. At boot there is **no webview**. A hidden popover stays warm for `KEEP_WARM` (60 s) and is then destroyed (`windows::free_later`). Keeping a hidden webview alive forever costs ~200 MB private and breaks the idle budget, so any new popover must go through `free_later` on every hide path.
 - After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip, emits the event the UI re-fetches on, **wakes the notifier** so it re-plans its single sleep, **and pushes this device's sync file**. Skipping it means a reminder fires at a stale time.
 
 ## 7. Commands
