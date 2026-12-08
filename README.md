@@ -106,6 +106,7 @@ Nothing in the app polls: the UI waits for events, and the notifier waits on a t
 | `src-tauri/src/importer.rs` | WhatsApp/email parsing, quoted-reply stripping, newsletter/OTP filter, dedupe, `import_preview` / `import_confirm` |
 | `src-tauri/src/notifier.rs` | Event-driven reminder loop; Windows toast XML buttons; notify-rust actions on macOS/Linux |
 | `src-tauri/src/windows.rs` | Lazy windows from `tauri.conf.json` (`"create": false`), tray anchoring, blur-to-hide |
+| `src-tauri/src/sync.rs` | Device sync: pairing code, XChaCha20-Poly1305 files in a shared folder, HLC per-field merge, OS file-watch, sync commands |
 | `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
 | `test-data/` | Realistic fixtures. The end-to-end tests assert exact results on them |
 
@@ -119,7 +120,10 @@ Nothing in the app polls: the UI waits for events, and the notifier waits on a t
 
 ## Sync design
 
-**Ora has no cloud or cross-device sync, on purpose.** The product promise is "your messages never leave this machine". Any sync server, even an end-to-end encrypted one, adds a network path, an account and a key-distribution problem. So *sync* here means two things: how state stays consistent **inside one machine**, and how data gets **into** Ora from other places.
+**Ora has no cloud server, on purpose.** The product promise is "your messages never leave your devices", and a sync server, even an end-to-end encrypted one, adds a network path, an account and a key-distribution problem. So *sync* here means three things:
+1. how state stays consistent **inside one machine**;
+2. how data gets **into** Ora from other places;
+3. how **your own devices** stay in step: paired with a code, end-to-end encrypted, and synced through a folder they already share, with per-field conflict resolution. Ora itself opens no network connection.
 
 ### 1. In-app sync: one source of truth, pushed by events
 
@@ -145,12 +149,72 @@ Nothing in the app polls: the UI waits for events, and the notifier waits on a t
 - **Re-import is safe within a batch:** candidates are de-duplicated by normalised text plus due time, so an email forwarded in two files produces one promise. *Not yet:* de-duplication against promises **already saved**, so importing the same chat twice creates duplicates (listed under [known bugs](#unfinished-work-known-bugs--limitations)).
 - **Provenance:** each row records its source (`import:whatsapp/rules`, `import:email/ollama:llama3.2`, `quick-capture`).
 
-### 3. If cross-device sync were added
+### 3. Cross-device sync: pairing, encryption, conflicts
 
-Here is the design I'd follow, so it doesn't weaken the threat model:
-- **End-to-end encrypted, server-blind:** a per-device key in each OS keychain, and devices paired by QR code to exchange a shared sync key. The server, or a dumb file drop such as iCloud Drive or Syncthing, only ever holds ciphertext.
-- **Change log, not file copy:** SQLCipher pages can't be merged. Sync an append-only log of row operations stamped with a hybrid logical clock, and merge per field with last-writer-wins. `status` (done beats open) and `due_at` (the latest snooze wins) resolve cleanly that way.
-- **Tombstones** for deletes, and **IDs are already random 128-bit**, so devices never collide.
+Code: [`src-tauri/src/sync.rs`](src-tauri/src/sync.rs) (protocol, crypto, watcher, commands), the sync half of [`db.rs`](src-tauri/src/db.rs) (clocks, tombstones, merge-apply), and [`SyncSettings.tsx`](src/components/SyncSettings.tsx) (UI).
+
+```text
+  laptop                              shared folder                              desktop
+  ──────                              (Dropbox / OneDrive / iCloud /             ───────
+                                       Syncthing / USB stick)
+  ora_tray.db ─export─seal──────►   9f3a….orasync   (laptop writes only this)
+              ◄─merge──open──────   c71e….orasync   (desktop writes only this)   ◄──seal─export─ ora_tray.db
+                                                                                 ──open──merge──►
+```
+
+**Pairing.**
+- The first device generates a fresh **32-byte sync key** from the OS CSPRNG and stores it in the OS keychain (`ora-tray` / `sync-key`), next to the database key and handled the same way (`Zeroizing`, never logged).
+- It is shown once as a **pairing code**: 55 Crockford-base32 characters in 11 groups, with a Fletcher-16 checksum so a typo is caught before anything is written. Crockford base32 has no I/L/O/U, and input is case-, dash- and space-insensitive.
+- The second device enters the code and the same folder path. **Joining checks the code first:** if the folder already holds sync files and none of them decrypts with the code, joining is refused (`WrongCode`) instead of silently creating a second, disconnected group.
+- *Not done:* a QR code. The code can be copied, or typed in about a minute.
+
+**Transport: a shared folder, not a server.**
+- Each device writes **only its own file**, `<device_id>.orasync`. It writes to a temp name and renames it into place, so readers never see half a file. No two devices ever write the same file, so Dropbox, OneDrive or Syncthing never has a conflict to resolve.
+- Ora never talks to the network; the folder's own tool moves the bytes. This keeps the "no network except loopback Ollama" rule intact. The CSP and capabilities are unchanged: the folder is read and written by the Rust core, not the WebView.
+
+**Encryption.**
+- Each file is `ORASYNC1 ‖ 24-byte random nonce ‖ XChaCha20-Poly1305(JSON snapshot)`, with the header bound in as associated data.
+- The folder (and whoever runs Dropbox) only ever sees ciphertext and file sizes.
+- A wrong key, a flipped bit or a truncated file **fails authentication and is never merged**. A file copied or renamed to impersonate another device is rejected, because the device id inside the authenticated plaintext must match the file name.
+- Snapshots are validated before they touch the DB (ids, statuses, clock format, field lengths), so a buggy or hostile peer can't write values the app itself couldn't.
+
+**Conflicts: a state-based CRDT with per-field last-writer-wins.**
+- Every mutable field (`text`, `person`, `due_at`, `status`) has its own **hybrid logical clock** stamp, `"<wall ms>.<counter>.<device id>"`, fixed-width so that string order *is* clock order.
+- A local edit stamps only the fields it touches: Done stamps `status`, Snooze stamps `due_at` and `status`, and an edit stamps what it changed.
+- Merging keeps, **per field**, the value with the larger stamp:
+
+| Scenario (both devices offline, then sync) | Result on both devices |
+|---|---|
+| Laptop ticks *Send deck* **done**; desktop rewords it to *Send final deck* | done **and** reworded: different fields, both kept |
+| Both reword the same promise | the later edit wins, identically everywhere. Same millisecond: higher counter, then device id |
+| Desktop snoozes it; laptop doesn't touch the date | the snooze survives |
+| One device deletes it, the other edits it | stays deleted: a **tombstone** beats any edit and stops stale copies resurrecting it |
+| A peer's file arrives twice, or out of order | no change the second time: the merge is idempotent, commutative and associative, so devices converge in any order |
+
+- **The HLC survives bad clocks.** Stamps never go backwards on a device, even if its wall clock does. Merging a peer's file advances the local clock past everything seen, so an edit made *after* seeing another device's edit always wins over it.
+- **No polling:**
+  - **push:** after every local write, `tray::promises_changed()` re-exports this device's file;
+  - **pull:** on an **OS file-change callback** for the folder (`notify`: ReadDirectoryChangesW / FSEvents / inotify), plus once at startup and on *Sync now*.
+
+  A merge that changes something runs the normal fan-out: tooltip, UI refresh, notifier re-plan, and a push. A merge that changes nothing writes nothing, so two devices never ping-pong.
+- **Schema v2 migration:** existing databases gain the four clock columns (default `''`, below every real stamp), a `tombstones` table and a `sync_meta` table. The database key, encryption and fail-fast checks are unchanged.
+
+**How it's tested** (`cargo test sync::`):
+- HLC monotonicity under a backwards clock;
+- per-field merge, tie-breaks and idempotence;
+- seal/open with the wrong key and with tampered bytes;
+- pairing-code round trip and typo detection;
+- validation of hostile snapshots;
+- and **two real encrypted databases syncing through a temp folder**: offline edits on both sides, a delete, idempotent re-pulls, foreign-group and renamed files reported but not merged, and a check that the folder contains no plaintext.
+
+**Trade-offs and limits (honest list)**
+- **Full snapshot per device, not a delta log.** For a personal promise list, a few hundred rows, the file is a few KB and the merge is trivially correct. At tens of thousands of rows you'd switch to an append-only op log with compaction.
+- **Last-writer-wins is per field, not per character.** Two people rewording the same text at once keep one version, not a blend. That's fine for one-line promises.
+- **Tombstones are never garbage-collected** (a few bytes each).
+- **A device with a clock set far in the future** would win every same-field conflict until real time catches up. A production version would cap how far ahead a peer stamp may be.
+- **Reminders fire on every paired device** that is running.
+- **Changing the folder or rotating the key** means *Turn off sync* and pairing again; there is no in-place key rotation.
+- **Not yet tried on two physical machines** with a real Dropbox or OneDrive folder. The end-to-end test runs both devices in one process against a temp folder.
 
 ---
 
@@ -544,7 +608,7 @@ Both were found by driving the release build with synthetic input, reading windo
 - No editing of an existing promise's text or date in the panel (only Done / Snooze); no delete in the UI.
 - Group-chat imports don't infer the recipient; pick or type it in Review.
 - The tray tooltip's overdue count refreshes on any change, when the panel opens, and when the notifier wakes at a due time. A promise that becomes overdue while the notifier sleeps toward a *later* item updates at that next wake.
-- No cross-device sync (see [Sync design](#sync-design)); one machine, one database.
+- Device sync has no QR pairing, no in-place key rotation and no folder picker (paste the path). It hasn't been tried on two physical machines yet. See [its limits](#3-cross-device-sync-pairing-encryption-conflicts).
 - No key-rotation or export/backup flow yet. Losing the keychain entry means losing the data, by design.
 - The global shortcut may already be taken (some IMEs use `Ctrl+Shift+Space`). The app logs this and keeps running; it isn't configurable yet.
 - Windows installers are unsigned.

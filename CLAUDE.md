@@ -21,7 +21,7 @@ These rules are **non-negotiable**. Any change that breaks one needs an explicit
 
 ## 2. Offline and encrypted storage
 
-- **100 % offline.** The only network traffic allowed is to a **local** model endpoint (Ollama on `127.0.0.1`), and only behind the optional `ollama` cargo feature. No telemetry, analytics, CDN fonts or remote assets. The CSP must not allow remote origins.
+- **100 % offline.** The only network traffic allowed is to a **local** model endpoint (Ollama on `127.0.0.1`), and only behind the optional `ollama` cargo feature. Device sync goes through a user-chosen **shared folder** (Dropbox / OneDrive / Syncthing / USB); Ora never opens a socket for it. No telemetry, analytics, CDN fonts or remote assets. The CSP must not allow remote origins.
 - Storage is a single local SQLite file, `ora_tray.db`, in Tauri's `app_data_dir()`.
 - The database is **encrypted at rest** with SQLCipher via `rusqlite` with the `bundled-sqlcipher` feature. Never link a plain SQLite.
 - All SQL lives in `src-tauri/src/db.rs`. Other modules call typed methods and never write SQL strings.
@@ -39,6 +39,9 @@ These rules are **non-negotiable**. Any change that breaks one needs an explicit
   - If the DB file exists but the keychain entry is missing, abort. **Never** quietly generate a new key over existing data.
   - If the stored key is not 64 hex chars, abort.
 - Never `Debug`/`Display`/`log` a key. Error types must not carry key material.
+- The **sync key** (`user = "sync-key"`) follows the same rules, with one documented exception: it is shown to the user as the pairing code, because that is how a second device gets it.
+- Sync files are sealed with XChaCha20-Poly1305 and validated before merging. Never merge a file that failed authentication or validation.
+- Every write in `db.rs` must stamp the HLC of each field it changes, and every delete must leave a tombstone. Otherwise sync silently loses or resurrects data.
 
 ## 4. Extraction is behind a trait
 
@@ -82,13 +85,14 @@ pub trait PromiseExtractor: Send + Sync {
 | `src-tauri/src/windows.rs` | Lazy windows (`create: false` in `tauri.conf.json`), tray anchoring, popover auto-hide on blur; the Import window is a normal window, destroyed on close |
 | `src-tauri/src/extractor.rs` | `PromiseExtractor` trait, `RuleBasedExtractor` (English + Hinglish), `FallbackExtractor`, `OllamaExtractor` (feature `ollama`) |
 | `src-tauri/src/importer.rs` | WhatsApp `.txt` + `.eml` parsing (quoted-reply stripping, newsletter/OTP skip), dedupe, `import_preview` / `import_confirm` |
+| `src-tauri/src/sync.rs` | Device sync: pairing code, sealed `<device_id>.orasync` files in a shared folder, HLC per-field LWW merge, OS file-watch (no polling), sync commands |
 | `src-tauri/src/notifier.rs` | One Tokio task: `select!` on sleep-until-next-due vs `Notify`; native toasts with Done / Snooze 1 hour |
 | `test-data/` | Realistic fixtures; `importer.rs` end-to-end tests assert exact results on them |
 | `src/App.tsx` | One bundle; renders `TrayPanel`, `QuickCapture` or `ImportReview` by window label |
 | `src/lib/api.ts` | The only place the UI calls `invoke` / `listen` |
 
 - Windows are declared in `tauri.conf.json` with `"create": false, "visible": false` and built on first use, then hidden (never destroyed). At boot there is **no webview**.
-- After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip, emits the event the UI re-fetches on, **and wakes the notifier** so it re-plans its single sleep. Skipping it means a reminder fires at a stale time.
+- After every DB write, call `tray::promises_changed(&app)`. It refreshes the tooltip, emits the event the UI re-fetches on, **wakes the notifier** so it re-plans its single sleep, **and pushes this device's sync file**. Skipping it means a reminder fires at a stale time.
 
 ## 7. Commands
 

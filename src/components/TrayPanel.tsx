@@ -13,7 +13,7 @@ import {
   type SnoozeOption,
 } from "../lib/api";
 import { formatDue, formatOverdue, groupPromises } from "../lib/time";
-import { CheckIcon, ClockIcon, ImportIcon, PlusIcon } from "./icons";
+import { CheckIcon, ClockIcon, ImportIcon, PlusIcon, SyncIcon } from "./icons";
 
 const LABEL = "tray-panel";
 
@@ -162,6 +162,13 @@ export function TrayPanel() {
             title="Import promises from a WhatsApp chat or emails"
           >
             <ImportIcon className="size-3.5" /> Import
+          </button>
+          <button
+            onClick={() => void api.openSync().catch((e) => setNotice(errorMessage(e)))}
+            className="btn-ghost"
+            title="Sync promises between your devices, end-to-end encrypted"
+          >
+            <SyncIcon className="size-3.5" /> Sync
           </button>
           <span className="ml-auto truncate text-[11px] text-neutral-400">
             {notice ?? (

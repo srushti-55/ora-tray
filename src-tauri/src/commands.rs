@@ -63,3 +63,8 @@ pub async fn open_quick_capture(app: AppHandle) -> Result<(), String> {
 pub async fn open_import(app: AppHandle) -> Result<(), String> {
     windows::show_import(&app).map_err(err)
 }
+
+#[tauri::command]
+pub async fn open_sync(app: AppHandle) -> Result<(), String> {
+    windows::show_sync(&app).map_err(err)
+}

@@ -19,6 +19,7 @@ use tauri::{
 pub const PANEL: &str = "tray-panel";
 pub const CAPTURE: &str = "quick-capture";
 pub const IMPORT: &str = "import";
+pub const SYNC: &str = "sync";
 
 /// Emitted to a window each time it is shown, so the UI can refresh and focus its input.
 pub const EVENT_SHOWN: &str = "ora://window-shown";
@@ -98,10 +99,21 @@ pub fn toggle_capture<R: Runtime>(app: &AppHandle<R>) {
 
 /// Open (or focus) the Import / Review window, centred.
 pub fn show_import<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    show_regular(app, IMPORT)
+}
+
+/// Open (or focus) the device-sync settings window, centred.
+pub fn show_sync<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
+    show_regular(app, SYNC)
+}
+
+/// A normal (non-popover) window: hides the panel, then shows this one centred. Destroyed on
+/// close, which frees its webview.
+fn show_regular<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<()> {
     if let Some(panel) = app.get_webview_window(PANEL) {
         panel.hide()?;
     }
-    let w = get_or_create(app, IMPORT)?;
+    let w = get_or_create(app, label)?;
     if !w.is_visible()? {
         w.center()?;
     }
@@ -174,7 +186,7 @@ fn get_or_create<R: Runtime>(app: &AppHandle<R>, label: &str) -> tauri::Result<W
     let w = WebviewWindowBuilder::from_config(app, &config)?.build()?;
 
     if !is_popover(label) {
-        // Regular window (Import): normal focus behaviour; closing destroys it and frees its
+        // Regular window (Import, Sync): normal focus behaviour; closing destroys it and frees its
         // webview. The app keeps running (see `RunEvent::ExitRequested` in lib.rs).
         return Ok(w);
     }

@@ -59,6 +59,17 @@ export interface ConfirmItem {
   source: string;
 }
 
+export interface SyncStatus {
+  enabled: boolean;
+  /** Set even when sync could not resume (e.g. folder gone, keychain entry missing). */
+  folder: string | null;
+  device_id: string;
+  peers: number;
+  /** Unix seconds, UTC. */
+  last_sync_at: number | null;
+  last_error: string | null;
+}
+
 export const api = {
   previewQuickCapture: (input: string) => invoke<ParsedCapture>("preview_quick_capture", { input }),
   saveQuickCapture: (input: string) => invoke<OraPromise>("save_quick_capture", { input }),
@@ -69,6 +80,14 @@ export const api = {
   openImport: () => invoke<void>("open_import"),
   importPreview: (files: ImportFile[]) => invoke<ImportReport>("import_preview", { files }),
   importConfirm: (items: ConfirmItem[]) => invoke<number>("import_confirm", { items }),
+  openSync: () => invoke<void>("open_sync"),
+  syncStatus: () => invoke<SyncStatus>("sync_status"),
+  /** Returns the pairing code to enter on the other device. */
+  syncCreate: (folder: string) => invoke<string>("sync_create", { folder }),
+  syncJoin: (folder: string, code: string) => invoke<SyncStatus>("sync_join", { folder, code }),
+  syncNow: () => invoke<SyncStatus>("sync_now"),
+  syncPairingCode: () => invoke<string>("sync_pairing_code"),
+  syncLeave: () => invoke<SyncStatus>("sync_leave"),
 };
 
 // Event names: keep in sync with `tray.rs` / `windows.rs`.

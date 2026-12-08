@@ -4,6 +4,7 @@ pub mod extractor;
 pub mod importer;
 pub mod notifier;
 pub mod parser;
+pub mod sync;
 pub mod tray;
 pub mod windows;
 
@@ -36,6 +37,9 @@ pub fn run() {
             // Event-driven reminders: one task sleeping until the next due promise.
             let notifier = notifier::start(app.handle());
             app.manage(notifier);
+
+            // Device sync, if this install was paired. Off the main thread; never blocks start.
+            sync::start(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -46,6 +50,13 @@ pub fn run() {
             commands::snooze_promise,
             commands::open_quick_capture,
             commands::open_import,
+            commands::open_sync,
+            sync::sync_status,
+            sync::sync_create,
+            sync::sync_join,
+            sync::sync_now,
+            sync::sync_pairing_code,
+            sync::sync_leave,
             importer::import_preview,
             importer::import_confirm,
         ])

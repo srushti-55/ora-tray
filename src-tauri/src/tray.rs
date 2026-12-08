@@ -51,10 +51,13 @@ pub fn build<R: Runtime>(app: &AppHandle<R>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Call after every write: updates the tooltip, tells open windows to re-fetch, and wakes
-/// the reminder task so it re-plans its single sleep.
+/// Call after every write: updates the tooltip, tells open windows to re-fetch, wakes the
+/// reminder task so it re-plans its single sleep, and publishes the new state to paired devices.
 pub fn promises_changed<R: Runtime>(app: &AppHandle<R>) {
     refresh_tooltip(app);
+    if let Some(syncer) = app.try_state::<crate::sync::Syncer>() {
+        syncer.push_now(app);
+    }
     if let Some(notifier) = app.try_state::<crate::notifier::Notifier>() {
         notifier.wake();
     }
